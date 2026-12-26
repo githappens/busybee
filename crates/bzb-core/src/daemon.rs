@@ -650,6 +650,7 @@ mod tests {
                 env: BTreeMap::new(),
                 label: None,
                 class_override: None,
+                fallback: None,
                 cores_wanted: None,
                 detached: false,
             }))
@@ -758,12 +759,12 @@ mod tests {
 
     #[tokio::test]
     async fn shared_capable_client_surfaces_a_v5_daemons_refusal_before_submission() {
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("v5.sock");
         fake_daemon(
             socket.clone(),
-            Response::error("protocol version 6 is not supported; bzbd speaks 5"),
+            Response::error("protocol version 7 is not supported; bzbd speaks 5"),
             vec![],
         )
         .await;
@@ -771,7 +772,7 @@ mod tests {
             panic!("expected an incompatible daemon to stop the client");
         };
         assert!(
-            message.contains("version 6") && message.contains("speaks 5"),
+            message.contains("version 7") && message.contains("speaks 5"),
             "{message}"
         );
     }

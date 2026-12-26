@@ -13,10 +13,15 @@ use cli::{Cli, ConfigAction, Mode};
 pub fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     bzb_core::classify::validate_cores(cli.class, cli.cores)?;
+    let overrides = bzb_core::classify::Overrides {
+        class: cli.class,
+        fallback: cli.fallback,
+        cores: cli.cores,
+    };
     let rt = tokio::runtime::Runtime::new()?;
     match cli.mode() {
-        Mode::Blocking => rt.block_on(enqueue::run(cli.cmd, cli.name, cli.class, cli.cores)),
-        Mode::Detach => rt.block_on(detach::run(cli.cmd, cli.name, cli.class, cli.cores)),
+        Mode::Blocking => rt.block_on(enqueue::run(cli.cmd, cli.name, overrides)),
+        Mode::Detach => rt.block_on(detach::run(cli.cmd, cli.name, overrides)),
         Mode::Cancel(lease) => rt.block_on(detach::cancel(lease)),
         Mode::Monitor => rt.block_on(monitor::app::run()),
         Mode::Status { json } => rt.block_on(status::run(json)),

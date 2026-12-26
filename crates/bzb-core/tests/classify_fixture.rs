@@ -60,6 +60,7 @@ fn fixture_cases_classify_as_expected() {
     for case in &fixture.case {
         let overrides = Overrides {
             class: case.override_class,
+            fallback: None,
             cores: case.override_cores,
         };
         let plan: Plan = classify(&case.argv, &overrides, &table);

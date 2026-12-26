@@ -2,24 +2,17 @@
 
 use anyhow::{bail, Result};
 use bzb_core::{
-    classify::Class,
+    classify::Overrides,
     daemon::connect_or_spawn_bzbd,
     protocol::{LeaseEvent, Request, Response},
 };
 
 use crate::enqueue::lease_request;
 
-pub async fn run(
-    cmd: Vec<String>,
-    name: Option<String>,
-    class: Option<Class>,
-    cores: Option<u32>,
-) -> Result<()> {
+pub async fn run(cmd: Vec<String>, name: Option<String>, overrides: Overrides) -> Result<()> {
     let mut conn = connect_or_spawn_bzbd().await?;
-    conn.send(Request::Submit(lease_request(
-        cmd, name, class, cores, true,
-    )?))
-    .await?;
+    conn.send(Request::Submit(lease_request(cmd, name, overrides, true)?))
+        .await?;
     // Wait only for the lease id; the pueue task id needs admission.
     loop {
         let line = match conn.events().next().await? {

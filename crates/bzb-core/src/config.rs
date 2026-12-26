@@ -648,6 +648,65 @@ static = "fair"
     }
 
     #[test]
+    fn fallback_changes_only_lookup_misses() {
+        use crate::classify::Fallback;
+        let mut table = default_table();
+        load(EXAMPLE).unwrap().apply_overrides(&mut table);
+        let fallback = Overrides {
+            fallback: Some(Fallback::Shared),
+            ..Overrides::default()
+        };
+        let cases: &[(&[&str], Option<Class>)] = &[
+            (&["./check"], None),
+            (&["sh", "-c", "make -j8"], None),
+            (&["env", "-i", "make"], None),
+            (&["nix", "develop", "make"], None),
+            (&["nix", "run", "ninja"], None),
+            (&["cmake", "-S", ".", "-B", "out"], None),
+            (&["cmake", "--build", "out"], Some(Class::Jobserver)),
+            (&["docker", "build", "."], Some(Class::None)),
+            (&["my-bench"], Some(Class::None)),
+            (&["mytool"], Some(Class::Static)),
+            (&["ninja"], Some(Class::Jobserver)),
+            (&["go", "test"], Some(Class::Static)),
+            (
+                &["nix", "develop", "--command", "./build.sh"],
+                Some(Class::Jobserver),
+            ),
+            (
+                &[
+                    "nix",
+                    "shell",
+                    "-c",
+                    "env",
+                    "X=a b",
+                    "nice",
+                    "-n",
+                    "5",
+                    "caffeinate",
+                    "-i",
+                    "ninja",
+                ],
+                Some(Class::Jobserver),
+            ),
+            (&["env", "MODE=test", "nice", "./check"], None),
+        ];
+        for &(cmd, matched) in cases {
+            let mut argv: Vec<_> = cmd.iter().map(|s| s.to_string()).collect();
+            argv.extend(["two words".into(), "$HOME;*|{cores}".into()]);
+            let plain = classify(&argv, &Overrides::default(), &table);
+            let opted_in = classify(&argv, &fallback, &table);
+            assert_eq!(plain.class, matched.unwrap_or(Class::None), "{cmd:?}");
+            assert_eq!(opted_in.class, matched.unwrap_or(Class::Shared), "{cmd:?}");
+            assert_eq!(plain.argv, argv);
+            assert_eq!(opted_in.argv, argv);
+            if matched.is_some() {
+                assert_eq!(plain, opted_in, "changed injection for {cmd:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_override_replaces_the_whole_row_for_its_tool() {
         let config = load("[overrides]\ncargo = { class = \"none\" }\n").expect("parse");
         let mut table = default_table();
@@ -929,6 +988,7 @@ env = {{ MODE = "check-{value}" }}"#
         config.apply_overrides(&mut table);
         let overrides = Overrides {
             class: Some(Class::Shared),
+            fallback: None,
             cores: None,
         };
         let plan = classify(&["mytool".into()], &overrides, &table);

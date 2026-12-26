@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use bzb_core::{
-    classify::{classify, default_table, validate_cores, Class, Overrides, Plan, Table},
+    classify::{classify, default_table, validate_cores, Class, Fallback, Overrides, Plan, Table},
     config::{Config, StaticDefault},
     enqueue::{shell_escape_join, TaskSpec},
     errors::BusybeeError,
@@ -54,7 +54,7 @@ pub(crate) enum Command {
         known: oneshot::Sender<bool>,
     },
     Status(oneshot::Sender<Result<StatusReply>>),
-    Classify(Vec<String>, oneshot::Sender<Class>),
+    Classify(Vec<String>, Option<Fallback>, oneshot::Sender<Class>),
     /// Acknowledged once in force, so a reload is only reported after it is.
     SetConfig {
         config: Box<Config>,
@@ -89,9 +89,13 @@ impl Handle {
             .await
     }
 
-    pub(crate) async fn classify(&self, argv: Vec<String>) -> Result<Class> {
+    pub(crate) async fn classify(
+        &self,
+        argv: Vec<String>,
+        fallback: Option<Fallback>,
+    ) -> Result<Class> {
         self.ask(
-            |reply| Command::Classify(argv, reply),
+            |reply| Command::Classify(argv, fallback, reply),
             "a classification request",
         )
         .await
@@ -292,6 +296,7 @@ impl Leases {
                         env: BTreeMap::new(),
                         label: Some(record.label),
                         class_override: None,
+                        fallback: None,
                         cores_wanted: None,
                         detached: true,
                     },
@@ -371,8 +376,12 @@ impl Leases {
                 self.drive(actions).await;
                 let _ = done.send(());
             }
-            Command::Classify(argv, reply) => {
-                let _ = reply.send(classify(&argv, &Overrides::default(), &self.table).class);
+            Command::Classify(argv, fallback, reply) => {
+                let overrides = Overrides {
+                    fallback,
+                    ..Overrides::default()
+                };
+                let _ = reply.send(classify(&argv, &overrides, &self.table).class);
             }
             Command::Status(reply) => {
                 let _ = reply.send(self.status());
@@ -520,6 +529,7 @@ impl Leases {
     ) {
         let overrides = Overrides {
             class: request.class_override,
+            fallback: request.fallback,
             cores: request.cores_wanted,
         };
         let mut plan = classify(&request.argv, &overrides, &self.table);
@@ -707,6 +717,7 @@ impl Leases {
             LeaseEvent::Admitted {
                 id: id.0,
                 pueue_task_id: task_id,
+                tool: self.leases[&id].plan.tool.clone(),
                 class: class.as_str().to_string(),
                 cores: share,
                 pool_size: self.params.pool_size,
@@ -1316,6 +1327,7 @@ mod tests {
             env: Default::default(),
             label: None,
             class_override: None,
+            fallback: None,
             cores_wanted: None,
             detached: false,
         }

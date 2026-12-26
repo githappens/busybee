@@ -772,3 +772,208 @@ fn shared_parent_only_passes_through_shared_children_using_the_running_config() 
     );
     busybee.wait_for_leases(0);
 }
+
+#[test]
+#[serial_test::serial]
+fn fallback_preserves_arguments_and_defers_core_validation_to_the_active_table() {
+    let Some(busybee) =
+        Busybee::start_on("pool_size = 4\n[overrides]\nprintenv = { class = \"static\" }\n")
+    else {
+        return;
+    };
+    let out = busybee.run_timed(&[
+        "--fallback",
+        "shared",
+        "--cores",
+        "2",
+        "--",
+        "printenv",
+        "BUSYBEE_CORES",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "2");
+    let out = busybee.run_timed(&[
+        "--fallback",
+        "shared",
+        "--cores",
+        "1",
+        "--detach",
+        "--",
+        "true",
+    ]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        stderr(&out).contains("--cores") && stderr(&out).contains("shared"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(busybee.status().unwrap().leases.is_empty());
+
+    for (flags, class) in [
+        (&["--fallback", "shared"][..], "shared"),
+        (&[][..], "none"),
+        (&["--class", "none"][..], "none"),
+    ] {
+        let mut args = flags.to_vec();
+        args.extend([
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s\n' "$BUSYBEE_CLASS" "$@""#,
+            "sh",
+            "--fallback",
+            "shared",
+            "two words",
+            "$HOME;*",
+        ]);
+        let out = busybee.run_timed(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!("{class}\n--fallback\nshared\ntwo words\n$HOME;*\n")
+        );
+        assert!(
+            stderr(&out).contains(&format!("running — <shell>, {class},")),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn fallback_waits_for_exclusive_then_overlaps_a_build() {
+    let Some(busybee) = Busybee::start() else {
+        return;
+    };
+    let dir = busybee.tmp.path();
+    let gate = dir.join("gate");
+    assert!(Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(dir.join("Makefile"), "all:\n\ttouch building && cat gate\n").unwrap();
+    let start = |args: &[&str]| {
+        let out = busybee.run_timed(args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        lease_id(&stdout(&out))
+    };
+    let cancel = |id: u64| {
+        let out = busybee.run_timed(&["cancel", &id.to_string()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    let exclusive = start(&["--detach", "--", "cat", gate.to_str().unwrap()]);
+    busybee.wait_for_a_running_task();
+    let shared = start(&[
+        "--detach",
+        "--fallback",
+        "shared",
+        "--",
+        "cat",
+        gate.to_str().unwrap(),
+    ]);
+    let rows = busybee.status().unwrap().leases;
+    assert_eq!(rows[0].class, "none");
+    assert_eq!(rows[1].id, shared);
+    assert_eq!(rows[1].class, "shared");
+    assert_eq!(rows[1].state, "queued");
+    assert!(rows[1].pueue_task_id.is_none());
+    cancel(exclusive);
+    let build = start(&[
+        "--detach",
+        "--fallback",
+        "shared",
+        "--",
+        "make",
+        "-C",
+        dir.to_str().unwrap(),
+    ]);
+    busybee.wait_for("build overlapping shared work", |s| {
+        dir.join("building").exists()
+            && s.leases.len() == 2
+            && s.leases.iter().all(|l| l.pueue_task_id.is_some())
+    });
+    let json: serde_json::Value =
+        serde_json::from_slice(&busybee.run_timed(&["status", "--json"]).stdout).unwrap();
+    let rows = &json["leases"];
+    assert_eq!(rows[0]["id"], shared);
+    assert_eq!(rows[0]["class"], "shared");
+    assert_eq!(rows[0]["cores"], 0);
+    assert_eq!(rows[1]["class"], "jobserver");
+    assert!(stdout(&busybee.run_timed(&["status"]))
+        .lines()
+        .any(|line| line.contains("cat") && line.contains("shared") && line.contains("no tokens")));
+    cancel(build);
+    cancel(shared);
+    busybee.wait_for_leases(0);
+}
+
+#[test]
+#[serial_test::serial]
+fn nested_fallback_uses_the_daemons_active_rules() {
+    let Some(busybee) =
+        Busybee::start_on("max_concurrent = 1\n[overrides]\ntrue = { class = \"none\" }\n")
+    else {
+        return;
+    };
+    let nested = |child: &[&str]| {
+        let mut args = vec![
+            "--class",
+            "shared",
+            "--",
+            env!("CARGO_BIN_EXE_busybee"),
+            "--fallback",
+            "shared",
+            "--",
+        ];
+        args.extend_from_slice(child);
+        busybee.run_timed(&args)
+    };
+    let out = nested(&["printenv", "BUSYBEE_CLASS"]);
+    assert!(
+        out.status.success()
+            && stdout(&out).contains("passing through")
+            && stdout(&out).lines().any(|line| line == "shared"),
+        "{}",
+        stdout(&out)
+    );
+    std::fs::write(busybee.tmp.path().join("config.toml"), "").unwrap();
+    for (tool, class) in [("true", "none"), ("go", "static"), ("ninja", "jobserver")] {
+        let out = nested(&["env", "A=b", tool]);
+        assert!(!out.status.success());
+        assert!(
+            stdout(&out).contains(&format!("cannot run a {class} command under shared lease")),
+            "{}",
+            stdout(&out)
+        );
+    }
+}
+
+#[tokio::test]
+async fn fallback_client_stops_at_a_v6_refusal_without_running_the_command() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = TempDir::new().unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.path().join("bzbd.sock")).unwrap();
+    let marker = dir.path().join("ran");
+    let peer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), r#"{"hello":7}"#);
+        writer.write_all(b"{\"Error\":{\"message\":\"protocol version 7 is not supported; bzbd speaks 6\"}}\n").await.unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+    };
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_busybee"));
+    cmd.env("BUSYBEE_STATE_DIR", dir.path())
+        .env("BUSYBEE_CONFIG", dir.path().join("config.toml"))
+        .args(["--fallback", "shared", "--", "touch"])
+        .arg(&marker)
+        .kill_on_drop(true);
+    let (_, out) = tokio::time::timeout(PATIENCE, async { tokio::join!(peer, cmd.output()) })
+        .await
+        .unwrap();
+    let out = out.unwrap();
+    assert!(!out.status.success() && !marker.exists());
+    assert!(stderr(&out).contains("speaks 6"), "{}", stderr(&out));
+}

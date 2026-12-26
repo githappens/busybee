@@ -49,7 +49,7 @@ busybee (client)  ──unix socket──▶  bzbd (broker)  ──pueue-lib─�
 
 Clients and bzbd speak newline-delimited JSON over `bzbd.sock`, one UTF-8 message per line. The client's first line is `{"hello": <protocol_version>}`; bzbd answers `Pong { version, pid }`, or `Error` when it does not speak that version, and closes. A line may not exceed 64 KiB in either direction; bzbd answers `Error` and closes rather than buffering a message that never ends, and a client that is sent an over-long line reports a protocol error rather than buffering it. An `Error` reporting an undecodable line does not echo it back, and its message is truncated to a kilobyte — a decoder quotes the input it choked on, so neither the echo nor the quote can turn a request that fit within the limit into an answer that does not.
 
-Protocol **6** adds the `shared` class and a read-only `Classify { argv }` request for nested clients. The hello version must match exactly. A v5 client and a v6 daemon, or the reverse, fail visibly during the handshake before any submission.
+Protocol **7** carries an optional `fallback` on both `Submit` and the read-only `Classify { argv, fallback }`. Its only value is `"shared"`. `Admitted` includes the resolved tool so the client can print the running line without a second classification. The hello version must match exactly. A v6 daemon could silently ignore the new field and run a miss exclusively. A v6 client and a v7 daemon, or the reverse, fail visibly during the handshake before submission. The client never retries a failed request outside the broker.
 
 **pueued** keeps what it is good at: spawning, process groups, log capture, persistence. Its dispatcher is bypassed (`parallel_tasks = 0` + `start_immediately`).
 
@@ -61,11 +61,11 @@ Every `busybee -- cmd` is a lease request:
 
 ```
 LeaseRequest { argv: Vec<String>, cwd, env, label: Option<String>,
-               class_override: Option<Class>, cores_wanted: Option<u32>,
-               detached: bool }
+               class_override: Option<Class>, fallback: Option<Fallback>,
+               cores_wanted: Option<u32>, detached: bool }
 ```
 
-Lifecycle: `Queued` → `Admitted { pueue_task_id, class, cores }` → `Finished { exit_code }`. A lease ends when pueued reports the task `Done`, or when the requesting client's connection drops (before admission: dropped from the queue; after: task killed, tokens returned). The client holds its socket open for the lease's whole life; connection = lease.
+Lifecycle: `Queued` → `Admitted { pueue_task_id, tool, class, cores }` → `Finished { exit_code }`. A lease ends when pueued reports the task `Done`, or when the requesting client's connection drops (before admission: dropped from the queue; after: task killed, tokens returned). The client holds its socket open for the lease's whole life; connection = lease.
 
 `detached: true` (`--detach`) is the one exception, and the reason the flag can keep its contract of returning immediately: the lease survives its connection, so bzbd runs it to completion whether or not anyone is still listening. Nothing holds it, so no Ctrl-C can reach it either — `Request::Cancel { lease }` (`busybee cancel <id>`) is the only way to end one early, and bzbd answers `Ack`, or `Error` when the lease is not there. A cancel that silently accepted an unknown id would report success for a task still on the machine.
 
@@ -86,7 +86,7 @@ Head-of-line blocking is intentional: a `none` lease needs an empty admitted set
 
 Operates on the argv the client received (the shell has already handled `|`, `&&`, redirects outside busybee). Steps:
 
-1. **Unwrap wrappers** until the first non-wrapper token: `nix develop [args] -c|--command`, `nix shell [args] -c`, `env [VAR=val...]`, `caffeinate [-flags]`, `nice [-n N]`. A shell string (`sh -c '...'`, `bash -lc '...'`) is opaque: class **none**. Unwrapped wrappers stay in `argv`, so an `env NAME=value` operand is applied by `env` *after* the daemon has set up the environment and wins over anything busybee injects under the same name (`env MAKEFLAGS=-j100 make`): drop that injection and emit a notice, exactly as for a user-supplied `-j`.
+1. **Unwrap wrappers** until the first non-wrapper token: `nix develop [args] -c|--command`, `nix shell [args] -c`, `env [VAR=val...]`, `caffeinate [-flags]`, `nice [-n N]`. Shell strings (`sh -c 'make -j8'`, `bash -lc '...'`) and unsupported wrapper forms (`env -i make`, `nix develop` without a command) are opaque lookup misses. Never inspect script text. Unwrapped wrappers stay in `argv`, so an `env NAME=value` operand is applied by `env` *after* the daemon has set up the environment and wins over anything busybee injects under the same name (`env MAKEFLAGS=-j100 make`): drop that injection and emit a notice, exactly as for a user-supplied `-j`.
 2. Look up the basename of the tool:
 
 | tool | class | injection | notes |
@@ -100,7 +100,7 @@ Operates on the argv the client received (the shell has already handled `|`, `&&
 | `ctest` | static | `CTEST_PARALLEL_LEVEL=n` | |
 | `pytest` | static | see opt-in table below | parallel mode is opt-in via the caller's `-n` |
 | `docker` with `build` | none | — | the VM has its own CPU cap |
-| everything else | none | — | |
+| no matching row | none by default | — | shared with `--fallback shared` |
 
 **pytest opt-in parallelism table.** busybee never adds `-n` to a pytest run
 that did not ask for it. Parallel pytest is opt-in via the caller's own `-n`:
@@ -118,11 +118,21 @@ that did not ask for it. Parallel pytest is opt-in via the caller's own `-n`:
 in the caller's `PYTEST_ADDOPTS` is not seen by the pure classifier and is
 not accounted for.
 
-A required token (`--build`, `build`) counts only as the tool's *first* argument, the position that selects a mode. cmake dispatches on that position exactly — `--build`, `--install`, `--open`, `-E` — so a `--build` anywhere else is another mode's operand (`cmake --install --build` installs into a directory named `--build`) or an argument of a payload command (`cmake -E env ./x --build`). Those, and cmake's other non-build modes, are **none**.
+A required token (`--build`, `build`) counts only as the tool's *first* argument, the position that selects a mode. cmake dispatches on that position exactly — `--build`, `--install`, `--open`, `-E` — so a `--build` anywhere else is another mode's operand (`cmake --install --build` installs into a directory named `--build`) or an argument of a payload command (`cmake -E env ./x --build`). Those and cmake's other non-build modes miss the built-in row.
 
 For `make`/`gmake` the parallelism scan walks argv the way make's own option parser does, because only the `-j` make actually sees overrides the injected jobserver: short options cluster (`-ksj8` puts `-j8` in `MAKEFLAGS`), the first value-taking option in a cluster swallows the rest of the token (`-Cjobs` is a directory, `-EFOO=j` an expression) and, when that value is mandatory, the next argument too (`make -f -kj` builds a makefile named `-kj`), and `--` ends the options. Other tools keep the plain scan for the flags their row lists.
 
-3. Overrides: `--class jobserver|static|shared|none`, `--cores N` (static target; ignored with a notice for jobserver class, refused for shared). A user-supplied parallelism flag always wins over injection and produces a one-line notice.
+3. **Resolve once against bzbd's active table.** A configured row replaces the built-in rows for its tool. A matching row always wins over `--fallback shared`, including a row whose class is `none`. Keep that row's injection and notices. Only a lookup miss uses the fallback. Without it a miss resolves to `none`. The policy is local to this invocation and has no configuration setting. Use it only when unrecognised work can safely overlap.
+
+   ```sh
+   busybee --fallback shared -- cmake -S . -B out # unmatched configure runs shared
+   busybee --fallback shared -- cmake --build out # jobserver
+   busybee --fallback shared -- docker build .    # matched none, exclusive
+   busybee --class shared -- cmake --build out    # forced shared, no jobserver
+   busybee -- tool --fallback shared              # literal tool arguments
+   ```
+
+   An explicit `--class jobserver|static|shared|none` overrides classification. `--class none` always requests exclusivity. Only `shared` is a valid fallback. Any other value is a usage error naming `shared`. Combining `--fallback` with any `--class` is also a usage error. The client rejects these before connecting. Busybee flags end at `--`. With a fallback, validate `--cores N` against the resolved class (static target, ignored with a notice for jobserver and none, refused for shared before queueing). A user-supplied parallelism flag always wins over injection and produces a one-line notice.
 4. Every task additionally gets `BUSYBEE_CLASS=<class>`, `BUSYBEE_CORES=<fair share>` and `BUSYBEE_LEASE=<id>` in its env. The first two are so opaque scripts can cooperate (`xcodebuild ... -jobs "${BUSYBEE_CORES:-8}"`). `BUSYBEE_LEASE` is how a nested `busybee` sees that it is already running under a lease and skips the queue (§Nesting). This is the only remedy for argv-only tools hidden inside scripts, and the only remedy for re-entrancy.
 
 For shared work `BUSYBEE_CLASS=shared`, `BUSYBEE_CORES=0` and `Admitted.cores = 0`. The client refuses explicit `--class shared` with `--cores` before submission. The daemon rejects any core request resolving to shared before `Queued`. Shared suppresses all built-in recipes, including jobserver flags, cargo test threads, worker counts, `-jobs` and pytest rewrites. The caller's argv and inherited parallelism settings stay intact.
@@ -172,7 +182,7 @@ A `busybee --` whose command itself invokes `busybee --` used to deadlock: the o
 
 **Client-side, no script parsing.** At admission the daemon writes `BUSYBEE_LEASE=<id>` into the task's environment. A blocking client that starts with that variable set asks bzbd whether the named lease is still live (`running` or `orphaned`, not `queued`). It reaches bzbd the way the submit path does, starting it if the socket is dead: a daemon that died under the parent is then restarted and has re-adopted the parent as `orphaned` before the question is asked. Taking a dead socket for "no parent" would submit behind that adopted lease and deadlock again. For a live jobserver, static or none parent, the client prints the pass-through line and `exec`s the command. No second lease, no queue, no tokens taken. Deeper nesting sees the same marker and passes through the same way.
 
-A live **shared** parent can pass through only shared children. An explicit child class wins. Otherwise the client asks bzbd for `Classify { argv }` on the same connection. It returns `Classified` with the class from the active submission table, including overrides and wrapper handling. A shared child inherits the parent lease and cannot request cores. For jobserver, static or none (including unknown tools), the blocking client exits nonzero before queueing or executing and suggests `--class shared` only if overlap is safe.
+A live **shared** parent can pass through only shared children. An explicit child class wins. Otherwise the client asks bzbd for `Classify { argv, fallback }` on the same connection, passing the child's own policy. It returns `Classified` with the class from the active submission table, including overrides and wrapper handling. An unmatched child passes through with `--fallback shared` and defaults to exclusive without it. A shared child inherits the parent lease and cannot request cores. For jobserver, static or none, the blocking client exits nonzero before queueing or executing and suggests `--class shared` only if overlap is safe.
 
 A stale marker — exported in a shell, a lease that has already finished, a value that is not a lease id — does not match a live lease, so the client submits normally. The common un-nested path does not talk to bzbd for this: the marker is absent, and there is no extra status round-trip.
 
@@ -199,7 +209,7 @@ No silent fallbacks anywhere: if bzbd cannot create its fifo or socket it refuse
 | bzbd is told to stop (SIGTERM) | running tasks are left alone; `leases.json` is written for the daemon that takes them over; the socket is unlinked; the fifo is left for the tasks that hold it |
 | fifo accounting drift | bzbd periodically checks `FIONREAD + Σ held ≤ pool_size`; excess tokens (a tool wrote extra bytes) are drained; a deficit is logged and corrected when the holding lease ends |
 
-A recovered shared lease retains its recorded class and concurrency slot, blocks exclusives and contributes zero to held tokens. It has no fifo reference to preserve.
+Only the resolved class matters for admission, the running line, `BUSYBEE_CLASS`, status, status JSON, the monitor and recovery. No fallback policy is persisted. A recovered shared lease retains its recorded class and concurrency slot, blocks exclusives and contributes zero to held tokens. It has no fifo reference to preserve.
 
 An admission held back behind an unsettled teardown or submission is an admission. The scheduler has already counted the lease as admitted and sized it, its drain target and a jobserver build's fair share `cores`, under the `pool_size` and `max_concurrent` in force when it admitted it; the daemon only delays starting it until the machine is accounted for. A [reload](#configuration) in that window does not revisit it: `Scheduler::set_params` never revokes an admission, so the held lease starts with the parameters it was sized under, exactly as a lease already running when the reload came keeps them. After a reload that lowers either value it can start with a fair share computed from the old pool, and one more lease can be running than the new `max_concurrent` allows. It cannot oversubscribe the pool: the shrink has already been taken from the fifo or booked as owed, a drain collects only what the fifo holds, and a jobserver build is bounded by the fifo whatever its `MAKEFLAGS` says. Requeueing held admissions on reload is not done; it needs a scheduler operation that un-admits a lease, the same surface the parked #18 will need, and is decided there.
 
@@ -304,7 +314,7 @@ Dev shell gains `gnumake` and `ninja`. CI (#14) runs the full suite on macOS and
 
 - **Keep pueue, add a broker** rather than replacing pueue: the broker is the novel part; pueue's supervision/logging stays useful; busybee keeps working during the transition. Replacing pueue later is a contained follow-up (give bzbd spawn duties).
 - **Opt-in join** (only `busybee --`-wrapped commands see the fifo) rather than exporting `MAKEFLAGS` globally: no always-on daemon, nothing breaks when bzbd is down. Ambient mode is parked (#15).
-- **Unknown → none**: every unrecognised command seen in practice was a benchmark, render, or opaque script — all of which want exclusivity. The override table and `--class` are the escape hatches.
+- **Unknown → none**: every unrecognised command seen in practice was a benchmark, render, or opaque script — all of which want exclusivity. The override table, `--class` and per-invocation `--fallback shared` are the escape hatches.
 - **Nested `busybee` passes through**: a child eligible under §Nesting `exec`s rather than queueing or erroring out. Error-out would break the documented composition (scripts self-gate so they can be called bare; agents wrap heavy commands). PID-ancestry as a belt-and-braces for `env -i` is parked (#64).
 - **User-supplied parallelism wins, class is unchanged**: `ninja -j8`, `make -j8` and the env spelling of the same thing (`env MAKEFLAGS=-j100 make`) all defeat the injection, so the task runs uncontrolled while admitted as `jobserver`, which reserves nothing. Accepted knowingly: the remedy is the notice, which tells the user to drop their flag. Demoting these to `none` (exclusive) is a defensible alternative, but it is one admission-policy decision covering every spelling — not something to apply to the env spelling alone — and it would make a plain `ninja -j8` block the whole pool. Revisit in the scheduler (#4), not in `classify`.
 - **CPU only** for this iteration. RAM admission (#16) reuses the lease/admission machinery later.

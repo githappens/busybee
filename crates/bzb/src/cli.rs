@@ -1,4 +1,4 @@
-use bzb_core::classify::Class;
+use bzb_core::classify::{Class, Fallback};
 use clap::{Parser, Subcommand};
 
 /// busybee — queued runner for resource-heavy tasks, with a live monitor.
@@ -16,6 +16,10 @@ pub struct Cli {
     /// Admission class to use instead of the one busybee infers.
     #[arg(long, global = true, value_name = "jobserver|static|shared|none")]
     pub class: Option<Class>,
+
+    /// Allow unmatched commands to overlap other work. Matched rules still win.
+    #[arg(long, global = true, value_name = "shared", conflicts_with = "class")]
+    pub fallback: Option<Fallback>,
 
     /// Cores to hold for a static task; ignored for jobserver, refused for shared.
     #[arg(long, global = true, value_name = "N")]
@@ -194,6 +198,39 @@ mod tests {
     fn hyphen_values_in_user_cmd_are_preserved() {
         let cli = parse(&["--", "cmake", "--build", "build", "--target", "x"]);
         assert_eq!(cli.cmd, vec!["cmake", "--build", "build", "--target", "x"]);
+    }
+
+    #[test]
+    fn fallback_conflicts_with_every_explicit_class() {
+        for class in ["none", "shared", "jobserver", "static"] {
+            let err = Cli::try_parse_from([
+                "busybee",
+                "--class",
+                class,
+                "--fallback",
+                "shared",
+                "--",
+                "true",
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn fallback_only_accepts_shared() {
+        for value in ["none", "static", "jobserver", "unknown"] {
+            let err =
+                Cli::try_parse_from(["busybee", "--fallback", value, "--", "true"]).unwrap_err();
+            assert!(err.to_string().contains("shared"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fallback_after_the_separator_belongs_to_the_command() {
+        let cli = parse(&["--", "tool", "--fallback", "shared"]);
+        assert_eq!(cli.fallback, None);
+        assert_eq!(cli.cmd, ["tool", "--fallback", "shared"]);
     }
 
     #[test]

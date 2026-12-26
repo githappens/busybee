@@ -214,6 +214,7 @@ pub fn request_in(argv: &[&str], cwd: &Path) -> LeaseRequest {
         env: std::env::vars().collect::<BTreeMap<_, _>>(),
         label: None,
         class_override: None,
+        fallback: None,
         cores_wanted: None,
         detached: false,
     }
