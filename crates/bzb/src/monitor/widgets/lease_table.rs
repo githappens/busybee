@@ -296,6 +296,25 @@ mod tests {
     }
 
     #[test]
+    fn monitor_distinguishes_exclusivity_grants_and_estimates() {
+        for (class, cores, description) in [
+            ("shared", Some(0), "no tokens"),
+            ("none", Some(6), "exclusive"),
+            ("static", Some(3), "holding 3"),
+            ("jobserver", None, "sharing"),
+            ("jobserver", Some(3), "using ~3"),
+        ] {
+            let mut row = lease(1, "running", class);
+            row.cores = cores;
+            let lines = draw(&[row], 90, 1);
+            assert!(
+                lines[0].contains(class) && lines[0].contains(description),
+                "expected {class} with {description} in {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shared_has_a_visible_row_without_a_token_grant() {
         let mut row = lease(7, "running", "shared");
         row.cores = Some(0);

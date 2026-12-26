@@ -99,14 +99,31 @@ impl Busybee {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async {
+        let request = async {
             let mut conn = Connection::connect(&self.socket()).await?;
             conn.send(Request::Status).await?;
             match conn.recv().await? {
                 Response::Status(status) => Ok(status),
                 other => anyhow::bail!("expected a status reply, got {other:?}"),
             }
-        })
+        };
+        runtime.block_on(async { tokio::time::timeout(PATIENCE, request).await? })
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let out = self.run_timed(&["status", "--json"]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).expect("decode status --json")
+    }
+
+    /// Check the free count as soon as the leases are gone, without retrying it.
+    pub fn assert_pool_idle(&self, pool: u32) {
+        self.wait_for_leases(0);
+        let reply = self.status_json();
+        assert_eq!(reply["leases"], serde_json::json!([]), "{reply}");
+        assert_eq!(reply["held"], 0, "{reply}");
+        assert_eq!(reply["free"], pool, "{reply}");
+        assert_eq!(reply["approx_in_use"], 0, "{reply}");
     }
 
     pub fn wait_for_leases(&self, count: usize) {

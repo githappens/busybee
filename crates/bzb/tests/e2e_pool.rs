@@ -211,7 +211,7 @@ fn a_static_task_drains_the_pool_and_hands_it_back() {
         THROTTLED_CEILING + 1
     );
 
-    assert_pool_idle(&busybee);
+    busybee.assert_pool_idle(POOL);
 }
 
 /// The static fair share counts every admitted lease: with two builds live it
@@ -317,7 +317,7 @@ fn a_static_task_beside_two_builds_gets_a_third_of_the_pool() {
         "both builds must run all their targets"
     );
 
-    assert_pool_idle(&busybee);
+    busybee.assert_pool_idle(POOL);
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn interrupting_a_queued_client_leaves_the_running_build_alone() {
     );
 
     // One lost token can hide inside the peak, but not in the free count.
-    assert_pool_idle(&busybee);
+    busybee.assert_pool_idle(POOL);
 }
 
 /// A queued lease holds nothing: the build keeps the whole pool for as long as
@@ -532,7 +532,7 @@ fn a_queued_lease_holds_no_tokens_while_it_waits() {
 
     let make = make.wait_with_output().expect("wait for the build");
     assert!(make.status.success(), "stderr: {}", stderr(&make));
-    assert_pool_idle(&busybee);
+    busybee.assert_pool_idle(POOL);
 }
 
 /// Line shapes from bzbd.md §Client output contract; admission is [`running`].
@@ -585,21 +585,6 @@ fn assert_preamble(out: &Output, running: &str) {
             .expect("a valid shape")
             .is_match(lines[lines.len() - 1]),
         "the last line is not the exit code; stderr was {text:?}"
-    );
-}
-
-/// Waits on the leases only, so the free count is checked, not waited for.
-fn assert_pool_idle(busybee: &Busybee) {
-    busybee.wait_for("an idle pool", |status| status.leases.is_empty());
-    let status = busybee.run(&["status", "--json"]);
-    assert!(status.status.success(), "stderr: {}", stderr(&status));
-    let reply: serde_json::Value =
-        serde_json::from_str(stdout(&status).trim()).expect("status --json prints one JSON line");
-    assert_eq!(
-        reply["free"].as_u64(),
-        Some(u64::from(POOL)),
-        "status was {}",
-        stdout(&status)
     );
 }
 
