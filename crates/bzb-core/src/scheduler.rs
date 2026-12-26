@@ -58,16 +58,15 @@ pub enum Event {
 /// [`Action::Notify`]s in queue order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Drain `drain_target` tokens (0 for [`Class::Jobserver`]) and start the
+    /// Drain `drain_target` tokens (0 for jobserver and shared) and start the
     /// task, then report back with [`Event::Started`].
     Admit {
         id: LeaseId,
         class: Class,
         drain_target: u32,
-        /// The `{cores}` value: the fair share for [`Class::Jobserver`], which
-        /// drains nothing (per admission, since one batch can admit leases
-        /// with different shares); `None` for static/none, which are told
-        /// what the drain collected (`drain_target` is only its upper bound).
+        /// The `{cores}` value is zero for shared and the admission-time fair
+        /// share for jobserver. Static and none get `None` here because the
+        /// drain determines the actual grant.
         cores: Option<u32>,
     },
     /// The lease's queue position changed; tell the client `ahead` tasks
@@ -85,7 +84,7 @@ pub struct AdmittedLease {
     pub id: LeaseId,
     pub class: Class,
     /// Tokens the daemon actually collected, 0 until [`Event::Started`]
-    /// arrives (and permanently 0 for [`Class::Jobserver`]).
+    /// arrives (and permanently 0 for jobserver and shared).
     pub cores_held: u32,
 }
 
@@ -201,6 +200,7 @@ impl Scheduler {
                 break;
             };
             let cores = match head.class {
+                Class::Shared => Some(0),
                 Class::Jobserver => Some(self.fair_share(None)),
                 Class::Static | Class::None => None,
             };
@@ -233,10 +233,10 @@ impl Scheduler {
             return None;
         }
         match r.class {
-            Class::Jobserver => Some(0),
+            Class::Jobserver | Class::Shared => Some(0),
             Class::Static => Some(self.fair_share(r.cores_wanted)),
             // Stricter than `Σ cores_held == 0`: admitted-but-not-started and
-            // jobserver leases hold no tokens yet still block exclusivity.
+            // jobserver or shared leases hold no tokens yet still block exclusivity.
             Class::None if self.admitted.is_empty() => {
                 Some(self.fair_share(Some(self.params.pool_size)))
             }
@@ -884,5 +884,96 @@ mod tests {
             (actions, s.snapshot())
         };
         assert_eq!(run(), run());
+    }
+
+    fn shared_admit(id: u64) -> Action {
+        Action::Admit {
+            id: LeaseId(id),
+            class: Class::Shared,
+            drain_target: 0,
+            cores: Some(0),
+        }
+    }
+
+    #[test]
+    fn shared_runs_at_saturation_until_the_concurrency_limit_and_returns_only_its_slot() {
+        let mut s = Scheduler::new(params(4, 3));
+        submit_and_start(&mut s, req(1, Class::Static, None), 4);
+        submit_and_start(&mut s, req(2, Class::Jobserver, None), 0);
+        assert_eq!(
+            submit_and_start(&mut s, req(3, Class::Shared, None), 0),
+            [shared_admit(3)]
+        );
+        assert_eq!(
+            s.handle(Event::Submit(req(4, Class::Shared, None))),
+            [Action::Notify {
+                id: LeaseId(4),
+                ahead: 0
+            }]
+        );
+        assert_eq!(s.handle(Event::Finished(LeaseId(3))), [shared_admit(4)]);
+        assert_eq!(
+            s.snapshot()
+                .admitted
+                .iter()
+                .map(|l| l.cores_held)
+                .collect::<Vec<_>>(),
+            [4, 0, 0]
+        );
+    }
+
+    #[test]
+    fn starting_shared_blocks_exclusive_and_its_followers_until_cancelled() {
+        let mut s = Scheduler::new(params(8, 4));
+        assert_eq!(
+            s.handle(Event::Submit(req(1, Class::Shared, None))),
+            [shared_admit(1)]
+        );
+        s.handle(Event::Submit(req(2, Class::None, None)));
+        s.handle(Event::Submit(req(3, Class::Shared, None)));
+        assert_eq!(s.snapshot().queued.len(), 2);
+        let actions = s.handle(Event::Cancel(LeaseId(1)));
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::Drop(LeaseId(1)),
+                Action::Admit {
+                    id: LeaseId(2),
+                    class: Class::None,
+                    ..
+                },
+                Action::Notify {
+                    id: LeaseId(3),
+                    ahead: 0
+                }
+            ]
+        ));
+        assert_eq!(
+            s.handle(Event::Started {
+                id: LeaseId(1),
+                cores_held: 0
+            }),
+            [Action::Drop(LeaseId(1))]
+        );
+        assert_eq!(s.handle(Event::Finished(LeaseId(2))), [shared_admit(3)]);
+    }
+
+    #[test]
+    fn shared_leases_count_towards_a_later_static_share() {
+        let mut s = Scheduler::new(params(8, 4));
+        for id in 1..=2 {
+            assert_eq!(
+                submit_and_start(&mut s, req(id, Class::Shared, None), 0),
+                [shared_admit(id)]
+            );
+        }
+        assert!(matches!(
+            s.handle(Event::Submit(req(3, Class::Static, None)))
+                .as_slice(),
+            [Action::Admit {
+                drain_target: 3,
+                ..
+            }]
+        ));
     }
 }

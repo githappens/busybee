@@ -14,6 +14,7 @@ use std::{
 };
 
 use bzb_core::{
+    classify::Class,
     daemon::Connection,
     protocol::{LeaseEvent, LeaseRequest, Request, Response, StatusReply, PROTOCOL_VERSION},
 };
@@ -616,4 +617,65 @@ async fn sigterm_leaves_the_running_task_its_record_and_the_fifo_alone() {
     assert_eq!(records[0]["id"], Value::from(id));
     assert_eq!(records[0]["pueue_task_id"], Value::from(task));
     assert!(fifo.exists(), "the fifo was unlinked under the task");
+}
+
+#[tokio::test]
+async fn shared_is_adopted_without_tokens_and_still_blocks_exclusives() {
+    let Some(pueued) = PueuedFixture::try_start() else {
+        return;
+    };
+    let mut daemon = pool_of_four(&pueued.config_path);
+    let gate = daemon.state_dir().join("gate");
+    assert!(Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap()
+        .success());
+    let mut req = request(&["cat", gate.to_str().unwrap()]);
+    req.class_override = Some(Class::Shared);
+    let mut conn = submit(&daemon, req).await;
+    assert!(matches!(event(&mut conn).await, LeaseEvent::Queued { .. }));
+    let LeaseEvent::Admitted {
+        id,
+        class,
+        cores: 0,
+        pueue_task_id,
+        ..
+    } = event(&mut conn).await
+    else {
+        panic!("expected admission with zero cores");
+    };
+    assert_eq!(class, "shared");
+    wait_for_task_to_run(&pueued.config_path, pueue_task_id, Duration::from_secs(10)).await;
+    daemon.kill();
+    let record = &leases_json(&daemon)[0];
+    assert_eq!(record["class"], "shared");
+    assert_eq!(record["cores_held"], 0);
+    assert!(record["fifo"].is_null());
+    daemon.restart();
+    let mut exclusive = submit(&daemon, request(&["true"])).await;
+    assert!(matches!(
+        event(&mut exclusive).await,
+        LeaseEvent::Queued { ahead: 1, .. }
+    ));
+    let s = status(&daemon).await;
+    assert_eq!((s.held, s.free), (0, 4));
+    assert_eq!(fifo_tokens(&daemon.fifo_path()), 4);
+    let orphan = &s.leases[0];
+    assert_eq!(orphan.id, id);
+    assert_eq!(orphan.state, "orphaned");
+    assert_eq!(orphan.class, "shared");
+    assert_eq!(orphan.cores, Some(0));
+    assert_eq!(s.leases[1].state, "queued");
+    let mut cancel = common::connect(&daemon).await;
+    cancel.send(Request::Cancel { lease: id }).await.unwrap();
+    assert!(matches!(cancel.recv().await.unwrap(), Response::Ack));
+    assert!(
+        matches!(event(&mut exclusive).await, LeaseEvent::Admitted { class, .. } if class == "none")
+    );
+    assert!(matches!(
+        event(&mut exclusive).await,
+        LeaseEvent::Finished { exit_code: 0, .. }
+    ));
+    assert_eq!(fifo_tokens(&daemon.fifo_path()), 4);
 }

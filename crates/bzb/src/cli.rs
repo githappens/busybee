@@ -14,10 +14,10 @@ pub struct Cli {
     pub detach: bool,
 
     /// Admission class to use instead of the one busybee infers.
-    #[arg(long, global = true, value_name = "jobserver|static|none")]
+    #[arg(long, global = true, value_name = "jobserver|static|shared|none")]
     pub class: Option<Class>,
 
-    /// Cores to hold for a static task; ignored for jobserver tasks.
+    /// Cores to hold for a static task; ignored for jobserver, refused for shared.
     #[arg(long, global = true, value_name = "N")]
     pub cores: Option<u32>,
 
@@ -194,5 +194,11 @@ mod tests {
     fn hyphen_values_in_user_cmd_are_preserved() {
         let cli = parse(&["--", "cmake", "--build", "build", "--target", "x"]);
         assert_eq!(cli.cmd, vec!["cmake", "--build", "build", "--target", "x"]);
+    }
+
+    #[test]
+    fn shared_is_an_explicit_class() {
+        let cli = Cli::try_parse_from(["busybee", "--class", "shared", "--", "./check"]).unwrap();
+        assert_eq!(cli.class.unwrap().as_str(), "shared");
     }
 }

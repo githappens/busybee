@@ -12,7 +12,7 @@ a decision are also announced as a comment on #2 so the decisions log stays find
 
 busybee today is strictly one-task-at-a-time (`pueue` group `busybee`, `parallel_tasks = 1`). That stops four parallel agent sessions from running four `cmake --build`s at once, but it also leaves the machine idle whenever the one running task cannot use every core, and it serialises things that could safely share. The README roadmap proposed cost-aware admission inside pueue; upstream has explicitly declined that scope (Nukesor/pueue#325: "perfectly suited for a big brother of Pueue"). busybee is that big brother.
 
-Goal: **one task alone gets the whole machine; N tasks share it; nothing is ever over-subscribed** — with zero ceremony for callers (`busybee -- <cmd>` stays the whole API) and no silent degradation.
+Goal: **one task alone gets the whole machine; N tasks share it; nothing is ever over-subscribed** — with zero ceremony for callers (`busybee -- <cmd>` stays the whole API) and no silent degradation. Explicit shared work opts out of CPU guarantees and limits while retaining queue and exclusivity rules.
 
 ## Key insight: the jobserver already solves dynamic sharing
 
@@ -30,7 +30,7 @@ GNU make's jobserver protocol (fifo style, make ≥ 4.4) is a pool of tokens in 
 | ctest | no | `CTEST_PARALLEL_LEVEL=N` |
 | pytest (+xdist) | no | `-n N` in argv (opt-in only; see §Classification) |
 
-So: one machine-wide fifo with `pool_size` tokens (default = logical cores). Every jobserver-aware build busybee runs gets `MAKEFLAGS` pointing at it and self-balances at compile-job granularity. Alone it drains all tokens; when a second build starts the two interleave token by token; when one finishes the other grows back within one compile unit's time. No daemon decision is involved in that rebalancing.
+So: one machine-wide fifo with `pool_size` tokens (default = logical cores). Every build admitted as jobserver gets `MAKEFLAGS` pointing at it and self-balances at compile-job granularity. Alone it drains all tokens; when a second build starts the two interleave token by token; when one finishes the other grows back within one compile unit's time. No daemon decision is involved in that rebalancing.
 
 Tools that cannot speak jobserver get **static** treatment: busybee pulls `n` tokens out of the same fifo on the task's behalf, holds them for the task's lifetime, and tells the tool `n` (env or argv). One pool, one accounting. Static tasks are locked at `n` until they exit (their tools read the number once); jobserver tasks grow and shrink. That asymmetry is the documented reason to prefer jobserver-aware tools.
 
@@ -48,6 +48,8 @@ busybee (client)  ──unix socket──▶  bzbd (broker)  ──pueue-lib─�
 **Umask policy.** bzbd tightens its process-wide umask before creating any control-surface file — directory mask `0700`, file mask `0600` — so the socket, state dir, fifo and `leases.json` are born owner-only without a separate `chmod`. This mask must not reach pueued or the tasks it runs: a task that creates a build directory under mask `0177` gets a directory with no execute bit, which its own children cannot enter. bzbd therefore captures the caller's umask before the first `restrict_umask` call and records it (`bzb-core/src/client.rs::set_spawn_umask`); when it spawns pueued (`connect_or_spawn`), it restores the caller's mask in the child via `pre_exec`, before exec. The process-wide mask is never relaxed around async work.
 
 Clients and bzbd speak newline-delimited JSON over `bzbd.sock`, one UTF-8 message per line. The client's first line is `{"hello": <protocol_version>}`; bzbd answers `Pong { version, pid }`, or `Error` when it does not speak that version, and closes. A line may not exceed 64 KiB in either direction; bzbd answers `Error` and closes rather than buffering a message that never ends, and a client that is sent an over-long line reports a protocol error rather than buffering it. An `Error` reporting an undecodable line does not echo it back, and its message is truncated to a kilobyte — a decoder quotes the input it choked on, so neither the echo nor the quote can turn a request that fit within the limit into an answer that does not.
+
+Protocol **6** adds the `shared` class and a read-only `Classify { argv }` request for nested clients. The hello version must match exactly. A v5 client and a v6 daemon, or the reverse, fail visibly during the handshake before any submission.
 
 **pueued** keeps what it is good at: spawning, process groups, log capture, persistence. Its dispatcher is bypassed (`parallel_tasks = 0` + `start_immediately`).
 
@@ -75,9 +77,10 @@ Queue is FIFO. A lease at the head is admitted when:
 2. Class-specific:
    - **jobserver**: admitted as soon as (1) holds; takes no tokens up front.
    - **static**: target `n = clamp(cores_wanted, 1, ceil(pool_size / (admitted_count + 1)))` — fair share at the moment of admission. bzbd reads up to `n` tokens from the fifo within `drain_deadline_ms` (default 2000), then starts the task with whatever it collected (minimum 1, the implicit token). Because jobserver clients return tokens after every job, the drain normally completes in well under a second and throttles the running jobserver builds to `pool − n`. The drain races the builds for every token they return, and a make that returns one reads the next microseconds later. A waiter the kernel has to wake, in `poll` or in a blocking `read`, loses most of those races on macOS, so the drain spins on non-blocking reads until it has its tokens or the deadline passes. The spin occupies one core only while the pool's tokens are out with running builds, typically a quarter of a second. A short drain under a hot build is therefore possible but rare.
+   - **shared**: explicitly opted in by flag or config. It can overlap jobserver, static and other shared work even with an empty fifo. Its drain target and grant are both zero, with no implicit jobserver slot, guaranteed CPU capacity or enforced CPU limit. It occupies a concurrency slot and counts in `admitted_count`, reducing the fair share used to size a later static admission.
    - **none**: static with `cores_wanted = pool_size`. This is today's exclusive behaviour and the default for anything unrecognised.
 
-Head-of-line blocking is intentional: a `none` lease waits for the pool to be fully free, and everything behind it waits too. Priorities, preemption and reordering are out of scope.
+Head-of-line blocking is intentional: a `none` lease needs an empty admitted set, and everything behind it waits too. Even a starting or recovered shared lease blocks exclusivity despite holding zero tokens. While a `none` lease is admitted nothing else can enter. The teardown barrier below also applies in both directions until pueued confirms the old task is gone. Priorities, preemption and reordering are out of scope.
 
 ## Classification (`classify(argv) -> Plan`)
 
@@ -119,12 +122,14 @@ A required token (`--build`, `build`) counts only as the tool's *first* argument
 
 For `make`/`gmake` the parallelism scan walks argv the way make's own option parser does, because only the `-j` make actually sees overrides the injected jobserver: short options cluster (`-ksj8` puts `-j8` in `MAKEFLAGS`), the first value-taking option in a cluster swallows the rest of the token (`-Cjobs` is a directory, `-EFOO=j` an expression) and, when that value is mandatory, the next argument too (`make -f -kj` builds a makefile named `-kj`), and `--` ends the options. Other tools keep the plain scan for the flags their row lists.
 
-3. Overrides: `--class jobserver|static|none`, `--cores N` (static target; ignored with a notice for jobserver class). A user-supplied parallelism flag always wins over injection and produces a one-line notice.
+3. Overrides: `--class jobserver|static|shared|none`, `--cores N` (static target; ignored with a notice for jobserver class, refused for shared). A user-supplied parallelism flag always wins over injection and produces a one-line notice.
 4. Every task additionally gets `BUSYBEE_CLASS=<class>`, `BUSYBEE_CORES=<fair share>` and `BUSYBEE_LEASE=<id>` in its env. The first two are so opaque scripts can cooperate (`xcodebuild ... -jobs "${BUSYBEE_CORES:-8}"`). `BUSYBEE_LEASE` is how a nested `busybee` sees that it is already running under a lease and skips the queue (§Nesting). This is the only remedy for argv-only tools hidden inside scripts, and the only remedy for re-entrancy.
+
+For shared work `BUSYBEE_CLASS=shared`, `BUSYBEE_CORES=0` and `Admitted.cores = 0`. The client refuses explicit `--class shared` with `--cores` before submission. The daemon rejects any core request resolving to shared before `Queued`. Shared suppresses all built-in recipes, including jobserver flags, cargo test threads, worker counts, `-jobs` and pytest rewrites. The caller's argv and inherited parallelism settings stay intact.
 
 The `Plan` is data: `{ class, tool: String, env_set: Vec<(String,String)>, env_unset: Vec<String>, argv: Vec<String>, argv_replacements: Vec<(usize,String)>, cores_wanted: Option<u32>, notices: Vec<String> }`. Executing it is a separate concern.
 
-`classify` never reads the environment or the filesystem, so values it emits carry placeholders the daemon substitutes at dispatch: `{fifo}` (fifo path), `{cores}` (fair share), `{cores-1}` (`max(1, cores − 1)`). These three are the only substitution points. `{cores}` is the task's share of the pool at admission. For static/none it is the number of tokens the drain actually collected (minimum 1, the implicit token), whose upper bound is the admission target `clamp(cores_wanted, 1, ceil(pool_size / (admitted_count + 1)))`; substituting the target after a short drain would let concurrent static tasks demand more cores than the pool has. For jobserver it is `ceil(pool_size / (admitted_count + 1))`, since it holds no tokens of its own and there is nothing collected to count. Jobserver tasks get a number at all because the threads they spawn that *don't* speak the protocol (`RUST_TEST_THREADS`) need bounding, and pool_size there would let every concurrently admitted task claim the whole machine. `argv_replacements` records positions inside the user-written prefix of `argv` where the classifier placed a `{cores}` placeholder (e.g. pytest's `-n auto` → `-n {cores}`); the appended suffix is always filled. `cores_wanted` carries `--cores` through to admission (never set for jobserver, which is where the notice comes from). `argv` is the whole command line as received, wrappers included, so the daemon runs it as-is. An override that forces `jobserver` on a row that has no fifo injection (an opaque script, a static tool) still gets `MAKEFLAGS`; forcing `static`/`none` keeps a core-count injection and drops a fifo one.
+`classify` never reads the environment or the filesystem, so values it emits carry placeholders the daemon substitutes at dispatch: `{fifo}` (fifo path), `{cores}` (fair share), `{cores-1}` (`max(1, cores − 1)`). These three are the only substitution points. `{cores}` is the task's share of the pool at admission. For shared it is zero. For static/none it is the number of tokens the drain actually collected (minimum 1, the implicit token), whose upper bound is the admission target `clamp(cores_wanted, 1, ceil(pool_size / (admitted_count + 1)))`; substituting the target after a short drain would let concurrent static tasks demand more cores than the pool has. For jobserver it is `ceil(pool_size / (admitted_count + 1))`, since it holds no tokens of its own and there is nothing collected to count. Jobserver tasks get a number at all because the threads they spawn that *don't* speak the protocol (`RUST_TEST_THREADS`) need bounding, and pool_size there would let every concurrently admitted task claim the whole machine. `argv_replacements` records positions inside the user-written prefix of `argv` where the classifier placed a `{cores}` placeholder (e.g. pytest's `-n auto` → `-n {cores}`); the appended suffix is always filled. `cores_wanted` carries `--cores` through to admission (never set for jobserver, which is where the notice comes from). `argv` is the whole command line as received, wrappers included, so the daemon runs it as-is. An override that forces `jobserver` on a row that has no fifo injection (an opaque script, a static tool) still gets `MAKEFLAGS`; forcing `static`/`none` keeps a core-count injection and drops a fifo one.
 
 ## Client output contract
 
@@ -134,12 +139,13 @@ Lines the client prints to **stderr** (stdout is reserved for the task's output)
 busybee: queued (2 ahead)
 busybee: running — cmake, jobserver, sharing 18-token pool with 1 other task
 busybee: running — xcodebuild, static, holding 9/18 cores (2 other tasks active)
+busybee: running — check, shared, no tokens (2 other tasks active)
 busybee: running — make, none, exclusive (18 cores)
 busybee: note: you passed -j8; ninja will ignore the shared pool
 busybee: command exited 0 (elapsed 2m14s)
 ```
 
-A nested blocking client that runs inside an already-admitted task prints one more line, then `exec`s:
+A nested blocking client eligible for pass-through prints one more line, then `exec`s:
 
 ```
 busybee: nested under lease 3, passing through
@@ -164,7 +170,9 @@ busybee: lease 7 detached (pueue task 12)
 
 A `busybee --` whose command itself invokes `busybee --` used to deadlock: the outer lease holds the machine, the inner client queues behind it, and both wait forever. The stall is indistinguishable from a slow build. That is not a user error. The documented pattern is that scripts gate their own compiler invocations so they can be called bare, and that agents wrap heavy commands in `busybee --`. Those two compose: `busybee -- ./build.sh` where `build.sh` already contains `busybee -- cargo`. GNU make solved the same shape with `MAKEFLAGS`; busybee does the same with an env marker. Tracking: githappens/busybee#64.
 
-**Client-side, no script parsing.** At admission the daemon writes `BUSYBEE_LEASE=<id>` into the task's environment. A blocking client that starts with that variable set asks bzbd whether the named lease is still live (`running` or `orphaned`, not `queued`). It reaches bzbd the way the submit path does, starting it if the socket is dead: a daemon that died under the parent is then restarted and has re-adopted the parent as `orphaned` before the question is asked. Taking a dead socket for "no parent" would submit behind that adopted lease and deadlock again. If it is, the parent already holds the machine: the client prints the pass-through line and `exec`s the command. No second lease, no queue, no tokens taken. Deeper nesting sees the same marker and passes through the same way.
+**Client-side, no script parsing.** At admission the daemon writes `BUSYBEE_LEASE=<id>` into the task's environment. A blocking client that starts with that variable set asks bzbd whether the named lease is still live (`running` or `orphaned`, not `queued`). It reaches bzbd the way the submit path does, starting it if the socket is dead: a daemon that died under the parent is then restarted and has re-adopted the parent as `orphaned` before the question is asked. Taking a dead socket for "no parent" would submit behind that adopted lease and deadlock again. For a live jobserver, static or none parent, the client prints the pass-through line and `exec`s the command. No second lease, no queue, no tokens taken. Deeper nesting sees the same marker and passes through the same way.
+
+A live **shared** parent can pass through only shared children. An explicit child class wins. Otherwise the client asks bzbd for `Classify { argv }` on the same connection. It returns `Classified` with the class from the active submission table, including overrides and wrapper handling. A shared child inherits the parent lease and cannot request cores. For jobserver, static or none (including unknown tools), the blocking client exits nonzero before queueing or executing and suggests `--class shared` only if overlap is safe.
 
 A stale marker — exported in a shell, a lease that has already finished, a value that is not a lease id — does not match a live lease, so the client submits normally. The common un-nested path does not talk to bzbd for this: the marker is absent, and there is no extra status round-trip.
 
@@ -191,6 +199,8 @@ No silent fallbacks anywhere: if bzbd cannot create its fifo or socket it refuse
 | bzbd is told to stop (SIGTERM) | running tasks are left alone; `leases.json` is written for the daemon that takes them over; the socket is unlinked; the fifo is left for the tasks that hold it |
 | fifo accounting drift | bzbd periodically checks `FIONREAD + Σ held ≤ pool_size`; excess tokens (a tool wrote extra bytes) are drained; a deficit is logged and corrected when the holding lease ends |
 
+A recovered shared lease retains its recorded class and concurrency slot, blocks exclusives and contributes zero to held tokens. It has no fifo reference to preserve.
+
 An admission held back behind an unsettled teardown or submission is an admission. The scheduler has already counted the lease as admitted and sized it, its drain target and a jobserver build's fair share `cores`, under the `pool_size` and `max_concurrent` in force when it admitted it; the daemon only delays starting it until the machine is accounted for. A [reload](#configuration) in that window does not revisit it: `Scheduler::set_params` never revokes an admission, so the held lease starts with the parameters it was sized under, exactly as a lease already running when the reload came keeps them. After a reload that lowers either value it can start with a fair share computed from the old pool, and one more lease can be running than the new `max_concurrent` allows. It cannot oversubscribe the pool: the shrink has already been taken from the fifo or booked as owed, a drain collects only what the fifo holds, and a jobserver build is bounded by the fifo whatever its `MAKEFLAGS` says. Requeueing held admissions on reload is not done; it needs a scheduler operation that un-admits a lease, the same surface the parked #18 will need, and is decided there.
 
 ## Configuration
@@ -209,14 +219,18 @@ static = "fair"           # or an integer
 
 [overrides]               # extend/replace classification rows without a release
 "./build.sh" = { class = "jobserver" }
+"check"      = { class = "shared", env = { MODE = "quick" } }
 "my-bench"   = { class = "none" }
 "mytool"     = { class = "static", env = { MYTOOL_THREADS = "{cores}" } }
 ```
 
 Ranges: `pool_size` 1..=4096 (the pipe capacity a pool has to fit in),
 `max_concurrent` ≥ 1, `drain_deadline_ms` 100..=60000, `defaults.static` `"fair"`
-or ≥ 1. An override's `class` is one of the three, and its `env` values carry
-only the placeholders §Classification lists. Nothing is applied in part: a file
+or ≥ 1. An override's `class` is one of the four, and its `env` values carry
+only the placeholders §Classification lists. A shared row accepts only plain
+values. Any resource placeholder (`{cores}`, `{cores-1}` or `{fifo}`) refuses
+the file. When `--class shared` overrides another row, each configured value
+containing a resource placeholder is dropped with a notice. Nothing is applied in part: a file
 that fails any of this is refused whole, naming the line, and bzbd refuses to
 start rather than run the machine's builds under a configuration nobody wrote.
 
@@ -254,7 +268,7 @@ TOML.
 
 ## Observability
 
-`busybee status [--json]`: free tokens, held tokens, each lease (id, label, tool, class, cores, state, elapsed, ahead-count). `tool` is the basename `classify` recognised, which is what decides the class; `label` is the caller's `--name` when there is one, so the two are separate fields. A `none` lease holds the machine rather than a token count, which is what its `cores` column says. The monitor TUI reads the same data: pool gauge plus one row per lease. Jobserver tasks show a per-lease estimate only when compiler-process attribution is available (attributed by counting compiler processes in each task's process group); otherwise the row shows neutral text ("sharing") and the estimate appears only in the pool legend as `approx_in_use`. The `cores` field in `StatusReply` is `null` for jobserver leases when per-process attribution is unavailable; it carries the attributed count when it is.
+`busybee status [--json]`: free tokens, held tokens, each lease (id, label, tool, class, cores, state, elapsed, ahead-count). `tool` is the basename `classify` recognised, which is what decides the class; `label` is the caller's `--name` when there is one, so the two are separate fields. A `none` lease holds the machine rather than a token count, which is what its `cores` column says. Shared leases report `"cores": 0` in JSON. Human status and the monitor show `no tokens` for running and orphaned shared leases and keep the ahead count for queued rows. The monitor TUI reads the same data: pool gauge plus one row per lease. Jobserver tasks show a per-lease estimate only when compiler-process attribution is available (attributed by counting compiler processes in each task's process group); otherwise the row shows neutral text ("sharing") and the estimate appears only in the pool legend as `approx_in_use`. The `cores` field in `StatusReply` is `null` for jobserver leases when per-process attribution is unavailable; it carries the attributed count when it is.
 
 `--json` prints `StatusReply` verbatim as one line, plus `approx_in_use` (`pool_size − free − held`, clamped at 0) so the estimate above does not have to be re-derived. The status command does not auto-start bzbd: asking what the pool is doing should not create the pool, and reporting a daemon that failed to start as an idle machine would be the silent fallback this document rules out everywhere else. With no daemon listening there is usually no pool and nothing being gated, so the client says so on stderr and exits 0, leaving stdout empty rather than inventing an all-zero reply. The exception is a bzbd that died with leases live: its tasks keep running (§Failure and recovery) and `leases.json` still records them, so the client reports that instead and exits non-zero — the pool is not idle and it cannot say what it holds.
 
@@ -291,7 +305,7 @@ Dev shell gains `gnumake` and `ninja`. CI (#14) runs the full suite on macOS and
 - **Keep pueue, add a broker** rather than replacing pueue: the broker is the novel part; pueue's supervision/logging stays useful; busybee keeps working during the transition. Replacing pueue later is a contained follow-up (give bzbd spawn duties).
 - **Opt-in join** (only `busybee --`-wrapped commands see the fifo) rather than exporting `MAKEFLAGS` globally: no always-on daemon, nothing breaks when bzbd is down. Ambient mode is parked (#15).
 - **Unknown → none**: every unrecognised command seen in practice was a benchmark, render, or opaque script — all of which want exclusivity. The override table and `--class` are the escape hatches.
-- **Nested `busybee` passes through**: a child whose parent already holds a lease `exec`s rather than queueing or erroring out. Error-out would break the documented composition (scripts self-gate so they can be called bare; agents wrap heavy commands). PID-ancestry as a belt-and-braces for `env -i` is parked (#64).
+- **Nested `busybee` passes through**: a child eligible under §Nesting `exec`s rather than queueing or erroring out. Error-out would break the documented composition (scripts self-gate so they can be called bare; agents wrap heavy commands). PID-ancestry as a belt-and-braces for `env -i` is parked (#64).
 - **User-supplied parallelism wins, class is unchanged**: `ninja -j8`, `make -j8` and the env spelling of the same thing (`env MAKEFLAGS=-j100 make`) all defeat the injection, so the task runs uncontrolled while admitted as `jobserver`, which reserves nothing. Accepted knowingly: the remedy is the notice, which tells the user to drop their flag. Demoting these to `none` (exclusive) is a defensible alternative, but it is one admission-policy decision covering every spelling — not something to apply to the env spelling alone — and it would make a plain `ninja -j8` block the whole pool. Revisit in the scheduler (#4), not in `classify`.
 - **CPU only** for this iteration. RAM admission (#16) reuses the lease/admission machinery later.
 - **Static tasks are locked in**: accepted; the alternatives (restarting xcodebuild with a bigger `-jobs`) are parked (#18).

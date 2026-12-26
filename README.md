@@ -45,6 +45,7 @@ number it was admitted with** until it exits, even if the machine empties out.
 busybee -- cmake --build build --target MyProject
 busybee --name "backend tests" -- cargo test --workspace
 busybee --class static --cores 4 -- ./scripts/bench.sh
+busybee --class shared -- ./check           # can overlap a build
 busybee --detach -- long-running-thing     # enqueue and return immediately
 busybee cancel 7                            # end a detached lease
 busybee monitor                             # live TUI
@@ -62,7 +63,7 @@ busybee: running — cmake, jobserver, sharing 18-token pool with 1 other task
 busybee: command exited 0 (elapsed 2m14s)
 ```
 
-`--class jobserver|static|none` overrides the class busybee infers, and
+`--class jobserver|static|shared|none` overrides the class busybee infers, and
 `--cores N` sets how many cores a static task asks for (ignored, with a notice,
 for a jobserver task). `busybee status` prints the pool and one row per lease,
 `--json` prints the daemon's reply as a single line, and `busybee monitor` shows
@@ -108,6 +109,18 @@ the gap the `xcodebuild` row spells out — `go build -p N`, `ctest -j N` and
 values busybee injects, while the lease holds the smaller share it was admitted
 at, so the tool oversubscribes it.
 
+Choose **shared** for a short check you know can overlap other work. It waits
+in FIFO order behind exclusives and counts toward `max_concurrent` even when
+the pool is empty. It takes no tokens or implicit jobserver slot. Its presence
+reduces the share calculated for a later static task. There is no CPU guarantee
+or enforced limit. Busybee leaves parallel flags and worker settings alone
+and refuses `--cores`. The task gets `BUSYBEE_CLASS=shared` and
+`BUSYBEE_CORES=0`. Status JSON reports `"cores": 0`, and human status and
+the monitor show `no tokens` while it runs.
+
+Update the client and daemon together. Shared leases require protocol 6, and
+a version mismatch stops the command before submission.
+
 **none** is the honest default for a command busybee cannot reason about: a
 benchmark, a render, an opaque `sh -c '…'`. It takes the whole pool and
 everything else waits — safe but wasteful, so name a better class when you can.
@@ -124,9 +137,12 @@ busybee --class static --cores 4 -- ./scripts/bench.sh
 # and inside bench.sh:  ./mytool --threads "${BUSYBEE_CORES:-4}"
 ```
 
-Wrapping a script that already gates its own compiler invocations is fine:
+Under a jobserver, static or exclusive parent,
 the inner `busybee` prints `nested under lease N, passing through` and runs
-the command. GNU make does the same with `MAKEFLAGS`.
+the command. Under a shared parent, only a shared child can pass through.
+Other blocking calls fail before running or queueing, including unknown tools
+unless marked shared by flag or configuration. Nested `--detach` still queues
+a separate lease.
 
 ## Configuration
 
@@ -150,6 +166,7 @@ static = "fair"           # or a fixed core count
 
 [overrides]               # add or replace classification rows without a release
 "./build.sh" = { class = "jobserver" }
+"check"      = { class = "shared", env = { MODE = "quick" } }
 "my-bench"   = { class = "none" }
 "mytool"     = { class = "static", env = { MYTOOL_THREADS = "{cores}" } }
 ```
@@ -161,8 +178,8 @@ static = "fair"           # or a fixed core count
 | `drain_deadline_ms` | integer 100–60000 | 2000 | How long a static task waits for its tokens before starting with what it collected. |
 | `defaults.static` | `"fair"` or integer ≥ 1 | `"fair"` | Cores such a task asks for: `"fair"` is its share of the pool at the moment it starts. |
 | `overrides.<tool>` | table | none | One classification row, replacing the built-in one for that tool outright. |
-| `overrides.<tool>.class` | `"jobserver"`, `"static"` or `"none"` | required | How the tool shares the pool. |
-| `overrides.<tool>.env` | table of strings | empty | Variables to set for the task, on top of what the class injects. Values may contain `{cores}`, `{cores-1}` and `{fifo}`, and nothing else. A variable busybee already set — `MAKEFLAGS` on a jobserver row, `BUSYBEE_CLASS`/`BUSYBEE_CORES`/`BUSYBEE_LEASE` on every row — keeps busybee's value and the row's is dropped with a notice; a jobserver row also reserves `CARGO_MAKEFLAGS`, which cargo reads first, so that one is dropped with nothing put in its place. |
+| `overrides.<tool>.class` | `"jobserver"`, `"static"`, `"shared"` or `"none"` | required | How the tool shares the pool. |
+| `overrides.<tool>.env` | table of strings | empty | Variables to set for the task, on top of what the class injects. Shared rows accept plain values only. Other rows may contain `{cores}`, `{cores-1}` and `{fifo}`, and nothing else. A variable busybee already set — `MAKEFLAGS` on a jobserver row, `BUSYBEE_CLASS`/`BUSYBEE_CORES`/`BUSYBEE_LEASE` on every row — keeps busybee's value and the row's is dropped with a notice; a jobserver row also reserves `CARGO_MAKEFLAGS`, which cargo reads first, so that one is dropped with nothing put in its place. |
 
 An override key is matched against the tool's basename, so `"./build.sh"` and
 `"build.sh"` name the same row (two keys that collapse to one are an error).
@@ -223,7 +240,8 @@ saying roughly this:
         busybee --class static --cores 4 -- ./scripts/bench.sh
 
     Wrapping a script that already calls `busybee --` internally is fine:
-    the inner invocation sees it is nested and passes through.
+    the inner invocation passes through unless a shared parent would run a
+    non-shared child.
 
     Read the `busybee: running — …` line on stderr: it names the tool, the
     class, and the cores you were given. `static, holding 4/18` means four

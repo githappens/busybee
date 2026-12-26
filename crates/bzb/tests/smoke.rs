@@ -614,3 +614,161 @@ async fn config_reload_against_a_wedged_daemon_gives_up() {
         stderr(&out)
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn shared_runs_with_zero_cores_and_mirrors_failure() {
+    let Some(busybee) = Busybee::start() else {
+        return;
+    };
+    let out = busybee.run_timed(&[
+        "--class",
+        "shared",
+        "--",
+        "sh",
+        "-c",
+        r#"echo "$BUSYBEE_CLASS:$BUSYBEE_CORES:$BUSYBEE_LEASE"; exit 42"#,
+    ]);
+    assert_eq!(out.status.code(), Some(42), "{}", stderr(&out));
+    assert!(stdout(&out)
+        .trim()
+        .strip_prefix("shared:0:")
+        .unwrap()
+        .parse::<u64>()
+        .is_ok());
+    assert!(
+        stderr(&out).contains("running — <shell>, shared, no tokens (0 other tasks active)"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn shared_refuses_cores_before_connecting() {
+    let Some(busybee) = Busybee::start() else {
+        return;
+    };
+    for mode in ["--detach", "--name=test"] {
+        let out = busybee.run_timed(&[mode, "--cores", "1", "--class", "shared", "--", "true"]);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("--cores") && stderr(&out).contains("shared"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!busybee.socket().exists());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn shared_is_visible_and_cancellable_while_a_static_lease_holds_the_pool() {
+    let Some(busybee) = Busybee::start() else {
+        return;
+    };
+    let gate = busybee.tmp.path().join("gate");
+    assert!(Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap()
+        .success());
+    let start = |class| {
+        let out = busybee.run_timed(&[
+            "--detach",
+            "--class",
+            class,
+            "--",
+            "cat",
+            gate.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        lease_id(&stdout(&out))
+    };
+    let full = start("static");
+    busybee.wait_for("saturated pool", |s| s.held == 4);
+    let shared = start("shared");
+    busybee.wait_for("shared task", |s| {
+        s.leases
+            .iter()
+            .any(|l| l.id == shared && l.pueue_task_id.is_some())
+    });
+    let json: serde_json::Value =
+        serde_json::from_slice(&busybee.run_timed(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(json["held"], 4);
+    assert_eq!(json["free"], 0);
+    let row = &json["leases"][1];
+    assert_eq!(row["id"], shared);
+    assert_eq!(row["class"], "shared");
+    assert_eq!(row["cores"], 0);
+    assert!(stdout(&busybee.run_timed(&["status"]))
+        .lines()
+        .any(|line| line.contains("shared") && line.contains("no tokens")));
+    let cancel = |id: u64| {
+        let out = busybee.run_timed(&["cancel", &id.to_string()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    cancel(shared);
+    busybee.wait_for("only the static lease", |s| {
+        s.leases.len() == 1 && s.leases[0].id == full && s.held == 4 && s.free == 0
+    });
+    cancel(full);
+    busybee.wait_for("all tokens returned", |s| {
+        s.leases.is_empty() && s.free == 4 && s.held == 0
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn shared_parent_only_passes_through_shared_children_using_the_running_config() {
+    let Some(busybee) =
+        Busybee::start_on("max_concurrent = 1\n[overrides]\ntrue = { class = \"shared\" }\n")
+    else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_busybee");
+    let nested = |args: &[&str]| {
+        let mut cmd = vec!["--class", "shared", "--", bin];
+        cmd.extend_from_slice(args);
+        busybee.run_timed(&cmd)
+    };
+    let out = nested(&["--class", "shared", "--", "sh", "-c", "exit 37"]);
+    assert_eq!(out.status.code(), Some(37), "{}", stdout(&out));
+    assert!(stdout(&out).contains("passing through"));
+    // The edit has not been reloaded. The daemon still classifies true as shared.
+    std::fs::write(busybee.tmp.path().join("config.toml"), "").unwrap();
+    let out = nested(&["--", "env", "MODE=quick", "true"]);
+    assert!(
+        out.status.success() && stdout(&out).contains("passing through"),
+        "{}",
+        stdout(&out)
+    );
+    let out = nested(&["--cores", "1", "--", "true"]);
+    assert!(
+        !out.status.success() && stdout(&out).contains("--cores"),
+        "{}",
+        stdout(&out)
+    );
+    let marker = busybee.tmp.path().join("executed");
+    for class in ["none", "static", "jobserver", ""] {
+        let mut args = Vec::new();
+        if !class.is_empty() {
+            args.extend(["--class", class]);
+        }
+        args.extend(["--", "touch", marker.to_str().unwrap()]);
+        let out = nested(&args);
+        let log = stdout(&out);
+        assert!(!out.status.success() && !marker.exists(), "{log}");
+        assert!(
+            log.contains("shared") && log.contains("--class shared") && !log.contains("queued"),
+            "{log}"
+        );
+    }
+    let out = nested(&["--detach", "--class", "none", "--", "true"]);
+    assert!(
+        out.status.success() && stdout(&out).contains("detached"),
+        "{}",
+        stdout(&out)
+    );
+    busybee.wait_for_leases(0);
+}

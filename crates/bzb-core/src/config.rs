@@ -178,7 +178,7 @@ impl Config {
                 // override, so it still gets the fifo.
                 inject: match over.class {
                     Class::Jobserver => Inject::Jobserver,
-                    Class::Static | Class::None => Inject::None,
+                    Class::Static | Class::Shared | Class::None => Inject::None,
                 },
                 parallel_flags,
                 env_set: over
@@ -357,7 +357,7 @@ impl Written {
                 );
             }
             for (name, value) in &row.get_ref().env {
-                if let Err(reason) = check_placeholders(value.get_ref()) {
+                if let Err(reason) = check_placeholders(value.get_ref(), row.get_ref().class) {
                     return refuse(value, format!("overrides.{key}.env.{name}: {reason}"));
                 }
             }
@@ -389,7 +389,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 /// Rejects any `{…}` the daemon does not substitute: it would reach the task
 /// verbatim, a literal `{threads}` where a number belongs.
-fn check_placeholders(value: &str) -> Result<(), String> {
+fn check_placeholders(value: &str, class: Class) -> Result<(), String> {
     let mut rest = value;
     while let Some(open) = rest.find('{') {
         rest = &rest[open..];
@@ -397,6 +397,11 @@ fn check_placeholders(value: &str) -> Result<(), String> {
             .find('}')
             .ok_or_else(|| format!("{rest:?} opens a placeholder that never closes"))?;
         let found = &rest[..=close];
+        if class == Class::Shared {
+            return Err(format!(
+                "shared commands cannot use the {found} placeholder"
+            ));
+        }
         if !PLACEHOLDERS.contains(&found) {
             return Err(format!(
                 "{found} is not a placeholder busybee substitutes (only {})",
@@ -887,5 +892,50 @@ static = "fair"
         let err = path_from(None, None, None).expect_err("there is no config path without HOME");
 
         assert!(err.to_string().contains("HOME"), "message was {err}");
+    }
+
+    #[test]
+    fn shared_rows_accept_plain_env_and_refuse_resource_placeholders() {
+        let row = |value: &str| {
+            format!(
+                r#"[overrides.check]
+class = "shared"
+env = {{ MODE = "check-{value}" }}"#
+            )
+        };
+        let config = load(&row("quick")).unwrap();
+        let mut table = default_table();
+        config.apply_overrides(&mut table);
+        let plan = classify(&["check".into()], &Overrides::default(), &table);
+        assert_eq!(plan.class.as_str(), "shared");
+        assert!(plan
+            .env_set
+            .contains(&("MODE".into(), "check-quick".into())));
+        for placeholder in ["{cores}", "{cores-1}", "{fifo}"] {
+            let message = error(&row(placeholder));
+            assert!(
+                message.contains("shared")
+                    && message.contains(placeholder)
+                    && message.contains("MODE"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn forcing_shared_drops_configured_worker_counts_with_a_notice() {
+        let config = load(EXAMPLE).unwrap();
+        let mut table = default_table();
+        config.apply_overrides(&mut table);
+        let overrides = Overrides {
+            class: Some(Class::Shared),
+            cores: None,
+        };
+        let plan = classify(&["mytool".into()], &overrides, &table);
+        assert!(!plan.env_set.iter().any(|(key, _)| key == "MYTOOL_THREADS"));
+        assert!(plan
+            .notices
+            .iter()
+            .any(|text| text.contains("MYTOOL_THREADS")));
     }
 }

@@ -4,7 +4,11 @@ mod common;
 
 use std::time::Duration;
 
-use bzb_core::{daemon::Connection, protocol::LeaseEvent};
+use bzb_core::{
+    classify::Class,
+    daemon::Connection,
+    protocol::{LeaseEvent, Response},
+};
 use bzb_test_support::PueuedFixture;
 use common::{
     event, leases_json, request, status, task_status, wait_for_no_leases, wait_for_task_to_end,
@@ -267,4 +271,32 @@ async fn a_pueued_that_never_comes_back_ends_the_running_leases() {
         other => panic!("expected a Finished event, got {other:?}"),
     }
     wait_for_no_leases(&daemon, Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn shared_with_cores_is_refused_before_queueing_even_for_a_configured_tool() {
+    let Some(pueued) = PueuedFixture::try_start() else {
+        return;
+    };
+    let daemon = Fixture::start_with(
+        Some("[overrides]\ntrue = { class = \"shared\" }\n"),
+        &[(
+            "PUEUE_CONFIG_PATH",
+            pueued.config_path.display().to_string(),
+        )],
+    );
+    for class_override in [None, Some(Class::Shared)] {
+        let mut req = request(&["true"]);
+        req.class_override = class_override;
+        req.cores_wanted = Some(1);
+        let mut conn = common::submit(&daemon, req).await;
+        let Response::Error { message } = conn.recv().await.unwrap() else {
+            panic!("expected refusal before Queued")
+        };
+        assert!(
+            message.contains("--cores") && message.contains("shared"),
+            "{message}"
+        );
+        assert!(status(&daemon).await.leases.is_empty());
+    }
 }
