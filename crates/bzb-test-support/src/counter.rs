@@ -24,6 +24,12 @@ pub struct Sample {
 /// Writes a Makefile of `targets` independent jobs into `dir`, each sleeping
 /// `sleep` seconds. Build it with `make run`.
 pub fn make_build(dir: &Path, targets: u32, sleep: &str) {
+    make_build_with(dir, targets, &format!("sleep {sleep}"));
+}
+
+/// Run a shell fragment between placing each marker and taking its sample.
+/// This lets a test hold the jobs at a gate until it has inspected the pool.
+pub fn make_build_with(dir: &Path, targets: u32, job: &str) {
     let names: Vec<String> = (1..=targets).map(|i| format!("t{i}")).collect();
     let makefile = format!(
         // `ls` writes the sample itself, so its mtime is the snapshot's.
@@ -32,7 +38,7 @@ pub fn make_build(dir: &Path, targets: u32, sleep: &str) {
          .PHONY: run $(TARGETS)\n\
          run: $(TARGETS)\n\
          $(TARGETS):\n\
-         \t@s=$(COUNTER_NAME).$@.$$$$; m=markers/$$s; touch $$m; sleep {sleep}; \\\n\
+         \t@s=$(COUNTER_NAME).$@.$$$$; m=markers/$$s; touch $$m; {job}; \\\n\
          \tls markers > pending/$$s; mv pending/$$s samples/$$s; rm $$m\n",
         targets_list = names.join(" "),
     );
