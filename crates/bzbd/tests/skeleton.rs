@@ -287,8 +287,13 @@ async fn a_protocol_version_mismatch_gets_an_error_and_the_connection_closes() {
 
 #[tokio::test]
 async fn shared_capable_daemon_refuses_a_v5_client() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
     assert_refused_version(5).await;
+}
+
+#[tokio::test]
+async fn fallback_capable_daemon_refuses_a_v6_client() {
+    assert_refused_version(6).await;
 }
 
 async fn assert_refused_version(version: u32) {

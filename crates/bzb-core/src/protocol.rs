@@ -6,13 +6,15 @@ use std::{collections::BTreeMap, io, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
-use crate::classify::Class;
+use crate::classify::{Class, Fallback};
 
 /// Bumped on every incompatible change to the types below; the handshake
 /// matches it exactly. 2: `LeaseView::tool`, 3: `detached`, 4: `ConfigReload`,
 /// 5: `LeaseView::cores` is `Option<u32>` (null when attribution unavailable).
 /// 6: shared leases with zero cores and read-only nested class resolution.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 7: `Submit` and `Classify` carry the fallback, `Admitted` returns the tool.
+/// A v6 daemon would silently ignore the fallback and run misses exclusively.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The longest line either end will read, so a newline-free stream cannot
 /// exhaust the daemon's (or a client's) memory.
@@ -71,6 +73,7 @@ pub enum Request {
     /// Resolve a nested command against the active table without queueing.
     Classify {
         argv: Vec<String>,
+        fallback: Option<Fallback>,
     },
     Submit(LeaseRequest),
     Cancel {
@@ -89,6 +92,7 @@ pub struct LeaseRequest {
     pub env: BTreeMap<String, String>,
     pub label: Option<String>,
     pub class_override: Option<Class>,
+    pub fallback: Option<Fallback>,
     pub cores_wanted: Option<u32>,
     /// `--detach`: the lease outlives the connection that asked for it, so
     /// hanging up does not cancel it. Only [`Request::Cancel`] does.
@@ -181,6 +185,7 @@ pub enum LeaseEvent {
     Admitted {
         id: u64,
         pueue_task_id: usize,
+        tool: String,
         class: String,
         cores: u32,
         pool_size: u32,
@@ -217,6 +222,22 @@ mod tests {
     }
 
     #[test]
+    fn fallback_round_trips_on_both_requests_and_rejects_other_values() {
+        for mut wire in [
+            serde_json::json!({"Classify":{"argv":["check"],"fallback":"shared"}}),
+            serde_json::json!({"Submit":{"argv":["check"],"cwd":"/","env":{},
+                "label":null,"class_override":null,"cores_wanted":null,"detached":false,
+                "fallback":"shared"}}),
+        ] {
+            let request: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+            let payload = wire.as_object_mut().unwrap().values_mut().next().unwrap();
+            payload["fallback"] = "none".into();
+            assert!(serde_json::from_value::<Request>(wire).is_err());
+        }
+    }
+
+    #[test]
     fn a_class_override_carries_only_a_known_class() {
         let request = LeaseRequest {
             argv: vec!["make".into()],
@@ -224,6 +245,7 @@ mod tests {
             env: BTreeMap::new(),
             label: None,
             class_override: Some(Class::Static),
+            fallback: None,
             cores_wanted: Some(4),
             detached: false,
         };

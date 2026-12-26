@@ -165,10 +165,29 @@ impl Table {
     }
 }
 
-/// User-supplied overrides (`--class`, `--cores`).
+/// Per-invocation policy for a command with no matching rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fallback {
+    Shared,
+}
+
+impl FromStr for Fallback {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "shared" => Ok(Self::Shared),
+            other => Err(format!("unknown fallback {other:?}: expected shared")),
+        }
+    }
+}
+
+/// User-supplied classification flags.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub class: Option<Class>,
+    pub fallback: Option<Fallback>,
     pub cores: Option<u32>,
 }
 
@@ -273,8 +292,12 @@ pub fn classify(argv: &[String], overrides: &Overrides, table: &Table) -> Plan {
     let (tool, args, env_assigned) = unwrap_wrappers(argv);
 
     let rule = table.lookup(&tool, args);
-    let table_class = rule.map_or(Class::None, |r| r.class);
-    let class = overrides.class.unwrap_or(table_class);
+    let class = match (overrides.class, rule, overrides.fallback) {
+        (Some(class), _, _) => class,
+        (_, Some(rule), _) => rule.class,
+        (_, None, Some(Fallback::Shared)) => Class::Shared,
+        (_, None, None) => Class::None,
+    };
 
     // Fifo recipes only suit Jobserver, core-count recipes only Static/None.
     // A forced jobserver class always gets the fifo (spec §Classification).
@@ -789,6 +812,7 @@ mod tests {
         };
         let overrides = Overrides {
             class: Some(Class::Jobserver),
+            fallback: None,
             cores: None,
         };
 
@@ -872,6 +896,7 @@ mod tests {
                 &["cargo".to_string(), "test".to_string()],
                 &Overrides {
                     class: Some(class),
+                    fallback: None,
                     cores: Some(2),
                 },
                 &default_table(),
@@ -898,6 +923,7 @@ mod tests {
             &["unknown-tool".to_string()],
             &Overrides {
                 class: None,
+                fallback: None,
                 cores: Some(2),
             },
             &default_table(),
@@ -929,6 +955,7 @@ mod tests {
     fn shared_suppresses_every_builtin_parallelism_recipe() {
         let overrides = Overrides {
             class: Some(Class::Shared),
+            fallback: None,
             cores: None,
         };
         for cmd in [

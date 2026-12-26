@@ -10,7 +10,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bzb_core::client::Client;
 use bzb_core::{
-    classify::{classify, default_table, validate_cores, Class, Overrides},
+    classify::{validate_cores, Class, Overrides},
     client,
     daemon::connect_or_spawn_bzbd,
     log::fetch_log_chunk,
@@ -31,8 +31,7 @@ const POLL: Duration = Duration::from_secs(1);
 pub fn lease_request(
     cmd: Vec<String>,
     name: Option<String>,
-    class: Option<Class>,
-    cores: Option<u32>,
+    overrides: Overrides,
     detached: bool,
 ) -> Result<LeaseRequest> {
     Ok(LeaseRequest {
@@ -41,31 +40,20 @@ pub fn lease_request(
         // The daemon runs the task, so it needs the caller's environment.
         env: std::env::vars().collect::<BTreeMap<_, _>>(),
         label: name,
-        class_override: class,
-        cores_wanted: cores,
+        class_override: overrides.class,
+        fallback: overrides.fallback,
+        cores_wanted: overrides.cores,
         detached,
     })
 }
 
-pub async fn run(
-    cmd: Vec<String>,
-    name: Option<String>,
-    class: Option<Class>,
-    cores: Option<u32>,
-) -> Result<()> {
-    if let Some(id) = live_parent_lease(&cmd, class, cores).await? {
+pub async fn run(cmd: Vec<String>, name: Option<String>, overrides: Overrides) -> Result<()> {
+    if let Some(id) = live_parent_lease(&cmd, &overrides).await? {
         // Queueing under a live parent lease would deadlock (bzbd.md §Nesting).
         eprintln!("{}", nest::passthrough_line(id));
         exec_command(&cmd)?;
     }
-    let request = lease_request(cmd, name, class, cores, false)?;
-    // Only for the running line; the admitted class comes back from bzbd.
-    let tool = classify(
-        &request.argv,
-        &Overrides { class, cores: None },
-        &default_table(),
-    )
-    .tool;
+    let request = lease_request(cmd, name, overrides, false)?;
 
     let mut conn = connect_or_spawn_bzbd().await?;
     conn.send(Request::Submit(request)).await?;
@@ -102,7 +90,7 @@ pub async fn run(
                 }
                 Some(Ok(Some(LeaseEvent::Notice { text }))) => eprintln!("busybee: note: {text}"),
                 Some(Ok(Some(LeaseEvent::Admitted {
-                    pueue_task_id, class, cores, pool_size, peers, ..
+                    pueue_task_id, tool, class, cores, pool_size, peers, ..
                 }))) => {
                     eprintln!("busybee: {}", running_line(&tool, &class, cores, pool_size, peers));
                     started_at = Some(Instant::now());
@@ -222,11 +210,7 @@ fn format_elapsed(d: Duration) -> String {
 
 /// The parent lease this process runs under, if bzbd still holds it: a stale
 /// marker must not disable gating.
-async fn live_parent_lease(
-    cmd: &[String],
-    class: Option<Class>,
-    cores: Option<u32>,
-) -> Result<Option<u64>> {
+async fn live_parent_lease(cmd: &[String], overrides: &Overrides) -> Result<Option<u64>> {
     let Ok(marker) = std::env::var(LEASE_ENV) else {
         return Ok(None);
     };
@@ -247,11 +231,15 @@ async fn live_parent_lease(
         .iter()
         .any(|lease| lease.id == id && lease.class == Class::Shared.as_str())
     {
-        let child = match class {
+        let child = match overrides.class {
             Some(class) => class,
             None => {
                 // Use the table currently in force, even after an unreloaded file edit.
-                conn.send(Request::Classify { argv: cmd.to_vec() }).await?;
+                conn.send(Request::Classify {
+                    argv: cmd.to_vec(),
+                    fallback: overrides.fallback,
+                })
+                .await?;
                 match conn.recv().await? {
                     Response::Classified(class) => class,
                     Response::Error { message } => {
@@ -264,7 +252,7 @@ async fn live_parent_lease(
         if child != Class::Shared {
             bail!("cannot run a {} command under shared lease {id}. Use --class shared only if the command can safely overlap other work", child.as_str());
         }
-        validate_cores(Some(child), cores)?;
+        validate_cores(Some(child), overrides.cores)?;
     }
     Ok(Some(id))
 }

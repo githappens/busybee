@@ -29,7 +29,7 @@ ninja ≥ 1.13, cargo, and `cmake --build` through those generators — get
 back as jobs finish. That is the **jobserver** class. Tools that cannot speak it
 get **static** treatment: busybee pulls `n` tokens out of the same fifo on their
 behalf, holds them for the task's lifetime, and tells the tool `n` through the
-one knob it has (`GOMAXPROCS`, `-jobs`, …). Anything unrecognised is **none**:
+one knob it has (`GOMAXPROCS`, `-jobs`, …). Unrecognised commands default to **none**:
 static, sized to the whole pool, so it runs alone.
 
 **Alone you get the machine; together you share it.** A single jobserver build
@@ -46,6 +46,7 @@ busybee -- cmake --build build --target MyProject
 busybee --name "backend tests" -- cargo test --workspace
 busybee --class static --cores 4 -- ./scripts/bench.sh
 busybee --class shared -- ./check           # can overlap a build
+busybee --fallback shared -- "$@"           # in a script, keep known tool rules
 busybee --detach -- long-running-thing     # enqueue and return immediately
 busybee cancel 7                            # end a detached lease
 busybee monitor                             # live TUI
@@ -88,12 +89,13 @@ returns, and the task outlives the client, so `Ctrl-C` cannot reach it —
 | `go` | static | `GOMAXPROCS=N` |
 | `ctest` | static | `CTEST_PARALLEL_LEVEL=N` |
 | `pytest` (+ xdist) | static | `PYTEST_ADDOPTS` gains `-n N`, which only pytest-xdist reads |
-| `docker build`, everything else | none | nothing injected — the task runs alone |
+| `docker build` | none | runs alone even with `--fallback shared` |
+| no matching rule | none by default | runs alone unless you opt into sharing |
 
 **Matched, not checked.** busybee classifies on the executable name plus, for
 the rows whose name carries one, the mode token as the tool's *first* argument.
 `cmake --install`, `cmake -E env ./x --build` and a non-build `docker` are
-therefore `none`, not jobserver. What is never checked is versions and
+therefore default to `none`. What is never checked is versions and
 generators: the jobserver rows assume make ≥ 4.4, ninja ≥ 1.13 and a Make or
 Ninja generator under `cmake --build`, so an older tool is still admitted as
 jobserver, ignores the fifo and runs at its own default.
@@ -118,19 +120,42 @@ and refuses `--cores`. The task gets `BUSYBEE_CLASS=shared` and
 `BUSYBEE_CORES=0`. Status JSON reports `"cores": 0`, and human status and
 the monitor show `no tokens` while it runs.
 
-Update the client and daemon together. Shared leases require protocol 6, and
-a version mismatch stops the command before submission.
+### Sharing only unmatched commands
 
-**none** is the honest default for a command busybee cannot reason about: a
-benchmark, a render, an opaque `sh -c '…'`. It takes the whole pool and
-everything else waits — safe but wasteful, so name a better class when you can.
+Use `--fallback shared` when a script dispatches a mix of commands and
+**all unrecognised work can safely overlap**. It applies to one invocation.
+Busybee keeps every matching rule from the daemon's active configuration
+or built-in table, including exclusive (`none`) rules.
+
+```bash
+busybee --fallback shared -- ./check           # shared if no rule matches
+busybee --fallback shared -- cmake -S . -B out # configure is unmatched by default
+busybee --fallback shared -- cmake --build out # still joins the jobserver
+busybee --fallback shared -- docker build .    # still exclusive
+busybee -- tool --fallback shared              # both words go to tool
+```
+
+`--class shared` forces sharing even for a recognised build
+and suppresses its built-in parallelism settings. `--class none` always
+requests exclusivity. Without either flag, unmatched work runs alone.
+Busybee never reads shell script text. Opaque commands like `sh -c 'make -j8'`
+and unsupported wrappers like `env -i make` miss the lookup and would run
+shared under the fallback, even though they start a build.
+
+The client accepts only `shared` for `--fallback` and rejects combining it
+with any `--class` before connecting. You can still pass `--cores N` for a
+matched static tool. If the result is shared, the daemon refuses the request
+before queueing. Update the client and daemon together for protocol 7.
+A version mismatch stops submission, and Busybee never retries a failed
+request outside the broker.
+
+### Scripts and nested commands
 
 Every task's environment carries `BUSYBEE_CLASS`, `BUSYBEE_CORES` and
 `BUSYBEE_LEASE` — the first two are the remedy for a tool hidden inside a
 script, the third is so a nested `busybee` can see it is already running
 under a lease and skip the queue instead of deadlocking behind its parent.
-Keep a fallback anyway, so the script still runs when it is invoked outside
-busybee:
+Give the script a default thread count for runs outside busybee.
 
 ```bash
 busybee --class static --cores 4 -- ./scripts/bench.sh
@@ -140,9 +165,9 @@ busybee --class static --cores 4 -- ./scripts/bench.sh
 Under a jobserver, static or exclusive parent,
 the inner `busybee` prints `nested under lease N, passing through` and runs
 the command. Under a shared parent, only a shared child can pass through.
-Other blocking calls fail before running or queueing, including unknown tools
-unless marked shared by flag or configuration. Nested `--detach` still queues
-a separate lease.
+An unmatched child needs its own `--fallback shared` or `--class shared` to
+pass through. A matching exclusive, static or jobserver rule still blocks
+pass-through with `--fallback shared`. Nested `--detach` queues a separate lease.
 
 ## Configuration
 

@@ -290,7 +290,8 @@ async fn handle(stream: UnixStream, leases: Handle, config: SharedConfig) -> Res
                 Ok(status) => Response::Status(status),
                 Err(err) => Response::error(format!("{err:#}")),
             },
-            Ok(Request::Classify { argv }) => match leases.classify(argv).await {
+            Ok(Request::Classify { argv, fallback }) => match leases.classify(argv, fallback).await
+            {
                 Ok(class) => Response::Classified(class),
                 Err(err) => Response::error(format!("{err:#}")),
             },

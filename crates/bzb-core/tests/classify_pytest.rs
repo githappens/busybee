@@ -10,7 +10,15 @@ fn plan(argv: &[&str]) -> bzb_core::classify::Plan {
 
 fn plan_with(argv: &[&str], class: Option<Class>, cores: Option<u32>) -> bzb_core::classify::Plan {
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-    classify(&argv, &Overrides { class, cores }, &default_table())
+    classify(
+        &argv,
+        &Overrides {
+            class,
+            cores,
+            fallback: None,
+        },
+        &default_table(),
+    )
 }
 
 // --- decision table: no -n ---------------------------------------------------
