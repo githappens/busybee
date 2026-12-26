@@ -282,6 +282,16 @@ async fn an_unterminated_hello_is_refused_instead_of_answered() {
 
 #[tokio::test]
 async fn a_protocol_version_mismatch_gets_an_error_and_the_connection_closes() {
+    assert_refused_version(9999).await;
+}
+
+#[tokio::test]
+async fn shared_capable_daemon_refuses_a_v5_client() {
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_refused_version(5).await;
+}
+
+async fn assert_refused_version(version: u32) {
     let daemon = Fixture::start();
     let stream = tokio::net::UnixStream::connect(daemon.socket_path())
         .await
@@ -290,7 +300,7 @@ async fn a_protocol_version_mismatch_gets_an_error_and_the_connection_closes() {
     let mut lines = BufReader::new(reader).lines();
 
     writer
-        .write_all(b"{\"hello\":9999}\n")
+        .write_all(format!("{{\"hello\":{version}}}\n").as_bytes())
         .await
         .expect("write hello");
 
@@ -300,7 +310,10 @@ async fn a_protocol_version_mismatch_gets_an_error_and_the_connection_closes() {
         .expect("read")
         .expect("a reply line");
     match serde_json::from_str::<Response>(&reply).expect("decode reply") {
-        Response::Error { message } => assert!(message.contains("9999"), "message was {message:?}"),
+        Response::Error { message } => assert!(
+            message.contains(&format!("version {version}")),
+            "message was {message:?}"
+        ),
         other => panic!("expected an Error, got {other:?}"),
     }
     assert!(

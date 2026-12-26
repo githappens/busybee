@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use bzb_core::{
-    classify::{classify, default_table, Class, Overrides, Plan, Table},
+    classify::{classify, default_table, validate_cores, Class, Overrides, Plan, Table},
     config::{Config, StaticDefault},
     enqueue::{shell_escape_join, TaskSpec},
     errors::BusybeeError,
@@ -45,7 +45,7 @@ pub(crate) enum Command {
     Submit {
         request: Box<LeaseRequest>,
         events: Events,
-        id: oneshot::Sender<LeaseId>,
+        id: oneshot::Sender<Result<LeaseId>>,
     },
     Hangup(LeaseId),
     /// `false` says there is no such lease.
@@ -54,6 +54,7 @@ pub(crate) enum Command {
         known: oneshot::Sender<bool>,
     },
     Status(oneshot::Sender<Result<StatusReply>>),
+    Classify(Vec<String>, oneshot::Sender<Class>),
     /// Acknowledged once in force, so a reload is only reported after it is.
     SetConfig {
         config: Box<Config>,
@@ -76,7 +77,7 @@ impl Handle {
             },
             "a submission",
         )
-        .await
+        .await?
     }
 
     pub(crate) async fn hangup(&self, lease: LeaseId) -> Result<()> {
@@ -86,6 +87,14 @@ impl Handle {
     pub(crate) async fn cancel(&self, lease: LeaseId) -> Result<bool> {
         self.ask(|known| Command::Cancel { lease, known }, "a cancellation")
             .await
+    }
+
+    pub(crate) async fn classify(&self, argv: Vec<String>) -> Result<Class> {
+        self.ask(
+            |reply| Command::Classify(argv, reply),
+            "a classification request",
+        )
+        .await
     }
 
     pub(crate) async fn status(&self) -> Result<StatusReply> {
@@ -362,6 +371,9 @@ impl Leases {
                 self.drive(actions).await;
                 let _ = done.send(());
             }
+            Command::Classify(argv, reply) => {
+                let _ = reply.send(classify(&argv, &Overrides::default(), &self.table).class);
+            }
             Command::Status(reply) => {
                 let _ = reply.send(self.status());
             }
@@ -504,29 +516,33 @@ impl Leases {
         &mut self,
         request: LeaseRequest,
         events: Events,
-        reply: oneshot::Sender<LeaseId>,
+        reply: oneshot::Sender<Result<LeaseId>>,
     ) {
-        let id = LeaseId(self.next_id);
-        self.next_id += 1;
-        // FIFO: everything already in the map is ahead of this one.
-        let ahead = self.leases.len();
         let overrides = Overrides {
             class: request.class_override,
             cores: request.cores_wanted,
         };
         let mut plan = classify(&request.argv, &overrides, &self.table);
+        if let Err(err) = validate_cores(Some(plan.class), request.cores_wanted) {
+            let _ = reply.send(Err(err.into()));
+            return;
+        }
+        let id = LeaseId(self.next_id);
+        self.next_id += 1;
+        // FIFO: everything already in the map is ahead of this one.
+        let ahead = self.leases.len();
         if plan.class == Class::Static && plan.cores_wanted.is_none() {
             plan.cores_wanted = self.static_default.cores_wanted();
         }
         let lease = Lease {
             request,
             conn: Some(events),
-            plan,
             pueue_task_id: None,
             cores_held: 0,
             started_at: SystemTime::now(),
             submitted_at: None,
-            fifo: Some(self.jobserver.path().to_path_buf()),
+            fifo: (plan.class != Class::Shared).then(|| self.jobserver.path().to_path_buf()),
+            plan,
         };
         let spec = LeaseSpec {
             id,
@@ -535,7 +551,7 @@ impl Leases {
         };
         self.leases.insert(id, lease);
         self.persist();
-        if reply.send(id).is_err() {
+        if reply.send(Ok(id)).is_err() {
             // The connection died before it learnt the id, so it cannot hang up.
             self.leases.remove(&id);
             self.persist();
@@ -636,7 +652,7 @@ impl Leases {
             );
         }
         let lease = self.leases.get(&id).expect("checked above");
-        // Jobserver: the fair share. Otherwise: the tokens held, at least one.
+        // Shared gets zero, jobserver its fair share. Only drained classes have a minimum of one.
         let share = cores.unwrap_or(got.max(1));
         let mut injected = inject(
             &lease.plan,
@@ -1322,6 +1338,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_teardown_defers_an_exclusive_even_with_a_full_fifo() {
+        let _umask = hold_umask(0o022);
+        let directory = tempfile::tempdir().unwrap();
+        let mut actor = actor(directory.path(), |_| {
+            let shared = Record {
+                class: Class::Shared,
+                ..teardown(1, 9, 0)
+            };
+            (vec![], vec![shared], 0)
+        });
+        let (events, _stream) = mpsc::unbounded_channel();
+        let (reply, result) = oneshot::channel();
+        actor.submit(request(&["true"]), events, reply).await;
+        let id = result.await.unwrap().unwrap();
+        assert!(
+            matches!(actor.deferred.front(), Some(Action::Admit { id: held, class: Class::None, .. }) if *held == id)
+        );
+        assert_eq!(free(&actor), POOL);
+        assert_eq!(actor.status().unwrap().leases[0].state, "queued");
+    }
+
+    #[tokio::test]
     async fn an_admission_held_back_is_reported_as_queued() {
         let _umask = hold_umask(0o022);
         let directory = tempfile::tempdir().expect("create a tempdir");
@@ -1478,7 +1516,10 @@ mod tests {
         let (events, _stream) = mpsc::unbounded_channel();
         let (id, asked) = oneshot::channel();
         actor.submit(request(&["make"]), events, id).await;
-        asked.await.expect("the submission names its lease");
+        asked
+            .await
+            .expect("the actor answered")
+            .expect("the submission names its lease");
         assert!(
             matches!(actor.deferred.front(), Some(Action::Admit { .. })),
             "the admission was not held back: {:?}",

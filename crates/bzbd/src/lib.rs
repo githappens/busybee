@@ -290,6 +290,10 @@ async fn handle(stream: UnixStream, leases: Handle, config: SharedConfig) -> Res
                 Ok(status) => Response::Status(status),
                 Err(err) => Response::error(format!("{err:#}")),
             },
+            Ok(Request::Classify { argv }) => match leases.classify(argv).await {
+                Ok(class) => Response::Classified(class),
+                Err(err) => Response::error(format!("{err:#}")),
+            },
             Ok(Request::Submit(request)) => {
                 return stream_lease(&mut incoming, &mut writer, &leases, request).await
             }
@@ -326,7 +330,10 @@ async fn stream_lease(
     request: bzb_core::protocol::LeaseRequest,
 ) -> Result<()> {
     let (events, mut incoming_events) = unbounded_channel();
-    let lease = leases.submit(request, events).await?;
+    let lease = match leases.submit(request, events).await {
+        Ok(id) => id,
+        Err(err) => return reply(writer, Response::error(format!("{err:#}"))).await,
+    };
     let streamed = stream_events(incoming, writer, &mut incoming_events).await;
     leases.hangup(lease).await?;
     streamed

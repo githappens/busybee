@@ -10,7 +10,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bzb_core::client::Client;
 use bzb_core::{
-    classify::{classify, default_table, Class, Overrides},
+    classify::{classify, default_table, validate_cores, Class, Overrides},
     client,
     daemon::connect_or_spawn_bzbd,
     log::fetch_log_chunk,
@@ -53,7 +53,7 @@ pub async fn run(
     class: Option<Class>,
     cores: Option<u32>,
 ) -> Result<()> {
-    if let Some(id) = live_parent_lease().await? {
+    if let Some(id) = live_parent_lease(&cmd, class, cores).await? {
         // Queueing under a live parent lease would deadlock (bzbd.md §Nesting).
         eprintln!("{}", nest::passthrough_line(id));
         exec_command(&cmd)?;
@@ -177,6 +177,11 @@ fn running_line(tool: &str, class: &str, cores: u32, pool_size: u32, peers: usiz
             "running — {tool}, {class}, sharing {pool_size}-token pool with {}",
             others(peers)
         )
+    } else if class == Class::Shared.as_str() {
+        format!(
+            "running — {tool}, {class}, no tokens ({} active)",
+            others(peers)
+        )
     } else if class == Class::None.as_str() {
         format!("running — {tool}, {class}, exclusive ({pool_size} cores)")
     } else {
@@ -217,19 +222,51 @@ fn format_elapsed(d: Duration) -> String {
 
 /// The parent lease this process runs under, if bzbd still holds it: a stale
 /// marker must not disable gating.
-async fn live_parent_lease() -> Result<Option<u64>> {
+async fn live_parent_lease(
+    cmd: &[String],
+    class: Option<Class>,
+    cores: Option<u32>,
+) -> Result<Option<u64>> {
     let Ok(marker) = std::env::var(LEASE_ENV) else {
         return Ok(None);
     };
     let mut conn = connect_or_spawn_bzbd().await?;
     conn.send(Request::Status).await?;
-    match conn.recv().await? {
-        Response::Status(status) => Ok(nest::passthrough_parent(Some(&marker), &status.leases)),
+    let status = match conn.recv().await? {
+        Response::Status(status) => status,
         Response::Error { message } => {
             bail!("cannot read status to check nesting: {message}")
         }
         other => bail!("expected a status reply while checking nesting, got {other:?}"),
+    };
+    let Some(id) = nest::passthrough_parent(Some(&marker), &status.leases) else {
+        return Ok(None);
+    };
+    if status
+        .leases
+        .iter()
+        .any(|lease| lease.id == id && lease.class == Class::Shared.as_str())
+    {
+        let child = match class {
+            Some(class) => class,
+            None => {
+                // Use the table currently in force, even after an unreloaded file edit.
+                conn.send(Request::Classify { argv: cmd.to_vec() }).await?;
+                match conn.recv().await? {
+                    Response::Classified(class) => class,
+                    Response::Error { message } => {
+                        bail!("cannot classify nested command: {message}")
+                    }
+                    other => bail!("expected a nested class, got {other:?}"),
+                }
+            }
+        };
+        if child != Class::Shared {
+            bail!("cannot run a {} command under shared lease {id}. Use --class shared only if the command can safely overlap other work", child.as_str());
+        }
+        validate_cores(Some(child), cores)?;
     }
+    Ok(Some(id))
 }
 
 /// Returns only if the exec itself failed.
@@ -296,6 +333,14 @@ mod tests {
         assert_eq!(
             running_line("make", "none", 1, 18, 0),
             "running — make, none, exclusive (18 cores)"
+        );
+    }
+
+    #[test]
+    fn shared_reports_no_tokens() {
+        assert_eq!(
+            running_line("check", "shared", 0, 4, 2),
+            "running — check, shared, no tokens (2 other tasks active)"
         );
     }
 }

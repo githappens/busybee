@@ -53,6 +53,8 @@ pub enum Class {
     Jobserver,
     /// Cannot speak jobserver; holds a fixed number of tokens for its lifetime.
     Static,
+    /// Opt-in overlap with no CPU grant or implicit jobserver slot.
+    Shared,
     /// Unrecognised or explicitly exclusive; takes the whole pool.
     None,
 }
@@ -62,6 +64,7 @@ impl Class {
         match self {
             Class::Jobserver => "jobserver",
             Class::Static => "static",
+            Class::Shared => "shared",
             Class::None => "none",
         }
     }
@@ -74,12 +77,26 @@ impl FromStr for Class {
         match s {
             "jobserver" => Ok(Class::Jobserver),
             "static" => Ok(Class::Static),
+            "shared" => Ok(Class::Shared),
             "none" => Ok(Class::None),
             other => Err(format!(
-                "unknown class {other:?}: expected jobserver, static or none"
+                "unknown class {other:?}: expected jobserver, static, shared or none"
             )),
         }
     }
+}
+
+/// Check explicit flags in the client and the resolved class in the broker.
+pub fn validate_cores(
+    class: Option<Class>,
+    cores: Option<u32>,
+) -> Result<(), crate::errors::BusybeeError> {
+    if class == Some(Class::Shared) && cores.is_some() {
+        return Err(crate::errors::BusybeeError::Other(
+            "--cores cannot be used with shared commands because they receive no tokens".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The injection recipe attached to a table row. Each variant is a fixed set
@@ -314,6 +331,13 @@ pub fn classify(argv: &[String], overrides: &Overrides, table: &Table) -> Plan {
     // dropped value is named.
     if let Some(rule) = rule {
         for (name, value) in &rule.env_set {
+            // An explicit shared override can replace a metered config row.
+            if class == Class::Shared && value.contains('{') {
+                plan.notices.push(format!(
+                    "dropping {name} for {} because shared commands cannot use resource placeholders", plan.tool
+                ));
+                continue;
+            }
             let taken = plan.env_set.iter().any(|(set, _)| set == name);
             let reserved =
                 class == Class::Jobserver && JOBSERVER_AUTH_VARS.contains(&name.as_str());
@@ -342,7 +366,8 @@ pub fn classify(argv: &[String], overrides: &Overrides, table: &Table) -> Plan {
             "--cores is ignored for an exclusive command; it holds the whole pool until it ends"
                 .to_string(),
         ),
-        (_, Some(cores)) => plan.cores_wanted = Some(cores),
+        (Class::Shared, Some(_)) => {} // Refused by validate_cores before admission.
+        (Class::Static, Some(cores)) => plan.cores_wanted = Some(cores),
         // Explicit `--cores` was not given.  Keep whatever `apply_pytest_plan`
         // (or future per-tool logic) set; for all other tools it stays `None`.
         (_, None) => {}
@@ -577,6 +602,9 @@ fn apply_pytest_plan(plan: &mut Plan, args: &[String], overrides: &Overrides) {
 
 fn flag_notice(tool: &str, flag: &str, inject: Inject, class: Class) -> String {
     match (tool, inject, class) {
+        (_, _, Class::Shared) => {
+            format!("you passed {flag}; shared commands run with your parallelism settings")
+        }
         ("ninja", _, _) => {
             format!("you passed {flag}; ninja ignores the pool when -j is explicit")
         }
@@ -891,9 +919,39 @@ mod tests {
 
     #[test]
     fn class_round_trips_through_strings() {
-        for class in [Class::Jobserver, Class::Static, Class::None] {
+        for class in [Class::Jobserver, Class::Static, Class::Shared, Class::None] {
             assert_eq!(Class::from_str(class.as_str()), Ok(class));
         }
         assert!(Class::from_str("parallel").is_err());
+    }
+
+    #[test]
+    fn shared_suppresses_every_builtin_parallelism_recipe() {
+        let overrides = Overrides {
+            class: Some(Class::Shared),
+            cores: None,
+        };
+        for cmd in [
+            "make",
+            "cargo test",
+            "cmake --build .",
+            "pytest -n auto",
+            "go test",
+            "ctest",
+            "xcodebuild",
+        ] {
+            let argv: Vec<_> = cmd.split_whitespace().map(String::from).collect();
+            let plan = classify(&argv, &overrides, &default_table());
+            assert_eq!(plan.argv, argv);
+            assert!(plan.argv_replacements.is_empty() && plan.env_unset.is_empty());
+            assert_eq!(plan.cores_wanted, None);
+            assert_eq!(
+                plan.env_set,
+                [
+                    ("BUSYBEE_CLASS".into(), "shared".into()),
+                    ("BUSYBEE_CORES".into(), "{cores}".into())
+                ]
+            );
+        }
     }
 }

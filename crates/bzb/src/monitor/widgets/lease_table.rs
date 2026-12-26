@@ -294,4 +294,15 @@ mod tests {
             "rows were {lines:?}"
         );
     }
+
+    #[test]
+    fn shared_has_a_visible_row_without_a_token_grant() {
+        let mut row = lease(7, "running", "shared");
+        row.cores = Some(0);
+        let lines = draw(&[row], 90, 1);
+        assert!(
+            lines[0].contains("shared") && lines[0].contains("no tokens"),
+            "{lines:?}"
+        );
+    }
 }

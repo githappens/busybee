@@ -146,7 +146,7 @@ pub(crate) fn printable(text: &str) -> String {
 pub(crate) fn cores(lease: &LeaseView) -> String {
     match lease.ahead {
         Some(ahead) => format!("{ahead} ahead"),
-        // A `none` lease owns the machine but drains no tokens.
+        None if lease.class == "shared" => "no tokens".to_string(),
         None if lease.class == "none" => "exclusive".to_string(),
         // Without per-process attribution a jobserver lease has no count of
         // its own (spec §Observability).
@@ -287,5 +287,13 @@ mod tests {
         let object: serde_json::Value = serde_json::from_str(&line).expect("decode");
         assert_eq!(object["approx_in_use"], 3);
         assert!(!line.contains('\n'), "line was {line:?}");
+    }
+
+    #[test]
+    fn shared_shows_no_tokens() {
+        let mut lease = reply().leases.remove(0);
+        lease.class = "shared".into();
+        lease.cores = Some(0);
+        assert_eq!(cores(&lease), "no tokens");
     }
 }

@@ -11,7 +11,8 @@ use crate::classify::Class;
 /// Bumped on every incompatible change to the types below; the handshake
 /// matches it exactly. 2: `LeaseView::tool`, 3: `detached`, 4: `ConfigReload`,
 /// 5: `LeaseView::cores` is `Option<u32>` (null when attribution unavailable).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: shared leases with zero cores and read-only nested class resolution.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The longest line either end will read, so a newline-free stream cannot
 /// exhaust the daemon's (or a client's) memory.
@@ -67,6 +68,10 @@ pub struct Hello {
 pub enum Request {
     Ping,
     Status,
+    /// Resolve a nested command against the active table without queueing.
+    Classify {
+        argv: Vec<String>,
+    },
     Submit(LeaseRequest),
     Cancel {
         lease: u64,
@@ -97,6 +102,7 @@ pub enum Response {
         pid: u32,
     },
     Status(StatusReply),
+    Classified(Class),
     /// The request was carried out. A cancel that changed nothing is an
     /// [`Response::Error`] instead: the caller named a lease that is not there.
     Ack,
@@ -152,7 +158,7 @@ pub struct LeaseView {
     pub tool: String,
     pub class: String,
     /// Token count for this lease, or `null` / absent when unavailable.
-    /// Static leases hold a fixed count; jobserver leases carry `null` until
+    /// Shared leases report 0, static a fixed count, and jobserver leases carry `null` until
     /// per-process attribution is implemented (spec §Observability).
     pub cores: Option<u32>,
     /// `queued`, `running`, or `orphaned` (adopted from a dead daemon, no

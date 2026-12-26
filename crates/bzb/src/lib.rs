@@ -12,6 +12,7 @@ use cli::{Cli, ConfigAction, Mode};
 
 pub fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    bzb_core::classify::validate_cores(cli.class, cli.cores)?;
     let rt = tokio::runtime::Runtime::new()?;
     match cli.mode() {
         Mode::Blocking => rt.block_on(enqueue::run(cli.cmd, cli.name, cli.class, cli.cores)),
