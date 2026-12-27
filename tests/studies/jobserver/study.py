@@ -128,14 +128,16 @@ class Build:
         self.client.wait()
         self.exited = time.time()
 
-    def finish(self):
+    def finish(self, offset_ns=0, lines=None):
         self.reader.join()
         if self.client.returncode != 0 or self.admitted is None:
             raise RuntimeError(f"{self.name} exited {self.client.returncode}: {''.join(self.messages)}")
         jobs = []
-        for line in self.log.read_text().splitlines():
+        if lines is None:
+            lines = self.log.read_text().splitlines()
+        for line in lines:
             start, end = line.split()
-            jobs.append((int(start) / 1e9, int(end) / 1e9))
+            jobs.append(((int(start) - offset_ns) / 1e9, (int(end) - offset_ns) / 1e9))
         return {"submitted": self.submitted, "admitted": self.admitted, "exited": self.exited, "jobs": sorted(jobs)}
 
 
@@ -225,8 +227,16 @@ def plans(args):
 
 
 def version(*argv):
-    done = subprocess.run(argv, capture_output=True, text=True)
+    done = subprocess.run(argv, capture_output=True, text=True, check=True)
     return (done.stdout or done.stderr).strip().splitlines()[0]
+
+
+def toolchain():
+    ninja = version("ninja", "--version")
+    if tuple(map(int, ninja.split(".")[:2])) < (1, 13):
+        raise RuntimeError(f"Ninja {ninja} lacks jobserver support, need 1.13 or newer")
+    return dict(cpus=os.cpu_count(), compiler=version("c++", "--version"), cc=version("cc", "--version"),
+                ninja=ninja, cmake=version("cmake", "--version"))
 
 
 def run(args):
@@ -330,6 +340,10 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ops = parser.add_subparsers(dest="op", required=True)
+    tree = ops.add_parser("tree", help="prepare a guest build tree and compiler launcher")
+    tree.add_argument("--work", type=Path, required=True)
+    tree.add_argument("--name", required=True)
+    tree.add_argument("--units", type=int, required=True)
     go = ops.add_parser("run")
     go.add_argument("--bin-dir", type=Path, required=True, help="the busybee and bzbd to study")
     go.add_argument("--work", type=Path, required=True, help="build trees; reused by a later run")
@@ -347,6 +361,14 @@ def main():
     show = ops.add_parser("report")
     show.add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.op == "tree":
+        work = args.work.resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        launcher = work / "launcher"
+        subprocess.run(["cc", "-O2", "-o", launcher, HERE / "launcher.c"], check=True)
+        make_tree(work, args.name, args.units, launcher)
+        print(json.dumps(toolchain()))
+        return
     run(args) if args.op == "run" else report(args)
 
 

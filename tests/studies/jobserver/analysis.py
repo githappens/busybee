@@ -88,3 +88,40 @@ def trial(builds, pool, startup=2.0):
             "longest_completion_gap_s": completion_gap(b), "median_job_s": durations[len(durations) // 2],
             "token_seconds": tokens, "implicit_seconds": sum(e - s for s, e in b["jobs"]) - tokens}
     return out
+
+
+def guest_trial(builds, pool, vcpus, static=False):
+    """Sweep simultaneous changes together. Only a running jobserver build
+    can account for an implicit job. Static jobs use their grant instead."""
+    out = trial(builds, pool)
+    begin = min(b["submitted"] for b in builds.values())
+    jobs = [job for b in builds.values() for job in b["jobs"]]
+    out["mean_running"] = mean_in_flight(jobs, begin, begin + out["batch_s"])
+    if "check" in builds:
+        out["check_s"] = max(e for _, e in builds["check"]["jobs"]) - builds["short"]["submitted"]
+    out["guest_peaks"] = {}
+    changes = {}
+    for name, b in builds.items():
+        steps = in_flight(b["jobs"])
+        guest = name in ("g1", "g2")
+        if guest:
+            out["guest_peaks"][name] = max(n for _, n in steps)
+        implicit = not (guest and static)
+        if not implicit:
+            metrics = out["builds"][name]
+            metrics["token_seconds"] += metrics["implicit_seconds"]
+            metrics["implicit_seconds"] = 0
+        previous = 0
+        for at, n in steps:
+            demand = max(0, n - implicit)
+            changes[at] = changes.get(at, 0) + demand - previous
+            previous = demand
+    at, demand, peak, over = begin, 0, 0, 0
+    for end, delta in sorted(changes.items()):
+        if demand > pool:
+            over += end - at
+        demand += delta
+        peak = max(peak, demand)
+        at = end
+    out.update(peak_beyond_implicit=peak, over_budget_s=over, vcpus=vcpus, raw=builds)
+    return out
