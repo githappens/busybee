@@ -241,10 +241,7 @@ class DoctorTests(unittest.TestCase):
 
     def test_human_and_json_output_carry_no_private_values(self):
         self.ready()
-        path = self.repo.root / "private/bin/tart"
-        self.repo.write_config(VALID_CONFIG + f'\n[tart]\npath = "{path}"\n')
         result = self.repo.doctor()
-        self.assertEqual(set(self.repo.fake.tools), {str(path)})
         for text in (json.dumps(result), vmctl.summary(result)):
             for private in (str(self.repo.root), manifest()["image"], manifest()["candidate"],
                             self.repo.fake.adapter.fingerprint(manifest()["image"])):
@@ -314,8 +311,8 @@ class ConfigTests(unittest.TestCase):
             for key in ("clone_strategy", "source", "user", "bootstrap_key"):
                 self.assertTrue(self.errors(text + f'{key} = "obsolete"\n'))
 
-    def test_tart_requires_an_absolute_path(self):
-        self.assertTrue(self.errors(VALID_CONFIG + '\n[tart]\npath = "bin/tart"\n'))
+    def test_no_other_tart_can_be_configured(self):
+        self.assertTrue(self.errors(VALID_CONFIG + '\n[tart]\npath = "/opt/tart"\n'))
 
 
 class ManifestTests(unittest.TestCase):
@@ -415,7 +412,7 @@ class CliTests(unittest.TestCase):
             for text, advice in (('{"schema": ', "damaged"), ('{"schema": "busybee.vm.registry/v1"}', "earlier")):
                 Path(tmp, "registry.json").write_text(text)
                 with self.subTest(text), mock.patch.object(vmctl, "load_config", return_value={}), \
-                        mock.patch.object(vmctl, "resolve_tart", return_value=("tart", "config")), \
+                        mock.patch.object(vmctl, "resolve_tart", return_value="tart"), \
                         mock.patch.object(contracts, "state_dir", return_value=Path(tmp)):
                     _, failed = vmctl.connect(Path(tmp), args, None, "status")
                 [found] = failed["findings"]

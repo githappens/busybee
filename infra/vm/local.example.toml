@@ -6,11 +6,6 @@ schema = 2
 # Controller state, worker registry and run evidence. Must stay inside build/vm/.
 state_dir = "build/vm"
 
-# Optional. Without it the controller uses the release infra/vm/install-tart.sh
-# puts under build/host-tools/, never a Tart on PATH.
-[tart]
-# path = "/path/to/tart.app/Contents/MacOS/tart"
-
 # Seconds. Finite and nested: command <= scenario <= run. Cleanup is the
 # separate window for collecting diagnostics after a timeout or cancellation.
 [deadlines]

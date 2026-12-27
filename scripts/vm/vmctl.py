@@ -97,16 +97,14 @@ def load_config(path, repo, findings):
     return None if errors else config
 
 
-def resolve_tart(repo, config, host, findings):
-    """The Tart executable: the config's, or the pinned release under build/host-tools."""
-    explicit = (config or {}).get("tart", {}).get("path")
-    path = explicit or str(repo / TART_APP)
+def resolve_tart(repo, host, findings):
+    """The pinned Tart under build/host-tools, or None. No other is ever used."""
+    path = str(repo / TART_APP)
     if host.executable(path):
-        return path, "config" if explicit else "pinned release"
-    findings.append(contracts.finding("tool_missing", "the configured tart is not an executable file" if explicit else
-                                      f"Tart {TART_PIN['version']} is not installed for the lab; run "
-                                      "infra/vm/install-tart.sh, or set [tart] path in the local config"))
-    return None, None
+        return path
+    findings.append(contracts.finding("tool_missing", f"Tart {TART_PIN['version']} is not installed for the lab; run "
+                                      "infra/vm/install-tart.sh"))
+    return None
 
 
 def make_tart(tool, config, repo, runner=tart.run, owned=None):
@@ -201,9 +199,9 @@ def doctor(repo, config_path, host, runner=tart.run):
     config = load_config(config_path, repo, findings)
     if (host.os_name(), host.arch()) != ("Darwin", "arm64"):
         findings.append(contracts.finding("host_unsupported", "lab VMs need macOS on Apple Silicon"))
-    tool, tool_source = resolve_tart(repo, config, host, findings)
+    tool = resolve_tart(repo, host, findings)
     data = {"host": {"os": host.os_name(), "arch": host.arch()},
-            "tools": {"tart": tool_source or "missing"},
+            "tools": {"tart": "pinned release" if tool else "missing"},
             "config": {"path": display(config_path, repo), "valid": config is not None},
             "controller": {"capabilities": list(CAPABILITIES)}}
 
@@ -240,7 +238,7 @@ def connect(repo, args, host, operation):
         findings.append(contracts.finding("config_invalid", f"no [templates.{name}] in the local config"))
     if findings:
         return None, contracts.result(operation, "environment_failure", "cannot run without a valid config", findings)
-    tool, _ = resolve_tart(repo, config, host, findings)
+    tool = resolve_tart(repo, host, findings)
     if findings:
         return None, contracts.result(operation, "environment_failure", "Tart is missing", findings)
     reg = registry.Registry(contracts.state_dir(config, repo))

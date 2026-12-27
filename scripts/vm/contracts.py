@@ -82,7 +82,7 @@ def state_dir(config, repo):
 def config_errors(config, repo):
     """Every problem with a parsed local config, as (code, message) pairs."""
     errors = []
-    known = {"schema", "state_dir", "tart", "deadlines", "budget", "worker", "concurrency",
+    known = {"schema", "state_dir", "deadlines", "budget", "worker", "concurrency",
              "templates"}
     for key in sorted(set(config) - known):
         errors.append(("config_invalid", f"unknown key {key!r}"))
@@ -99,11 +99,6 @@ def config_errors(config, repo):
         if not state.is_relative_to((repo / STATE_ROOT).resolve()) or not state.is_relative_to(repo.resolve()):
             errors.append(("config_invalid", f"state_dir must stay inside {STATE_ROOT}/"))
             state = None
-
-    tool = config.get("tart", {})
-    if not isinstance(tool, dict) or set(tool) - {"path"} or \
-            not all(isinstance(v, str) and Path(v).is_absolute() for v in tool.values()):
-        errors.append(("config_invalid", "[tart] may only set the absolute path of the tart executable"))
 
     _bounded("deadlines", config.get("deadlines"), DEADLINE_BOUNDS, errors)
     deadlines = config.get("deadlines")
