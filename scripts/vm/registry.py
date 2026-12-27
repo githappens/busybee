@@ -1,17 +1,16 @@
-"""Which Parallels VMs the controller owns.
+"""Which VMs the controller owns.
 
 A VM is claimed here before it is created and released after it is deleted,
 so an interrupted controller can always find what it left behind. Every
-mutating Parallels call checks this registry; nothing else is ever touched.
+mutating Tart call checks this registry; nothing else is ever touched.
 """
 import json
 import os
 from pathlib import Path
 
-SCHEMA = "busybee.vm.registry/v1"
+SCHEMA = "busybee.vm.registry/v2"
 PREFIX = "busybee-lab-"
-# A slot is the long-lived macOS guest; its `holder` is the run leasing it.
-ROLES = ("candidate", "validation", "worker", "slot")
+ROLES = ("candidate", "validation", "worker")
 
 
 class Registry:
@@ -41,29 +40,15 @@ class Registry:
     def entries(self):
         return self._load()["vms"]
 
-    def name_for(self, vm_id):
-        return next((name for name, entry in self.entries().items() if entry["vm_id"] == vm_id), None)
-
     def claim(self, name, role, template, run_id, deadline, parent=None):
-        """`parent` is the VM id of the baseline a clone depends on."""
+        """`parent` is the baseline VM a clone comes from."""
         if not name.startswith(PREFIX) or role not in ROLES:
             raise ValueError(f"refusing to claim {name!r} as {role!r}")
         data = self._load()
         if name in data["vms"]:
             raise ValueError(f"{name} is already claimed")
-        data["vms"][name] = {"role": role, "template": template, "run_id": run_id, "vm_id": None,
+        data["vms"][name] = {"role": role, "template": template, "run_id": run_id,
                              "deadline": deadline, "parent": parent}
-        self._save(data)
-
-    def bind(self, name, vm_id):
-        data = self._load()
-        data["vms"][name]["vm_id"] = vm_id
-        self._save(data)
-
-    def hold(self, name, run_id, deadline):
-        """Record which run leases a slot, and until when; None frees it."""
-        data = self._load()
-        data["vms"][name].update(holder=run_id, deadline=deadline)
         self._save(data)
 
     def release(self, name):

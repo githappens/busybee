@@ -39,7 +39,8 @@ touch; do not reformat the workspace as a side effect of something else.
 The VM lab controller (`docs/design/agent-lab.md`) is Python under
 `scripts/vm/`, with its regression scenarios under `tests/scenarios/`, outside
 the Cargo workspace. Its preflight and tests need no
-Parallels; `doctor` reads the host's Parallels when one is installed:
+Tart; `doctor` reads the pinned Tart that `infra/vm/install-tart.sh` puts under
+`build/`, and says so when it is missing:
 
 ```sh
 nix develop -c python3 scripts/vm/vmctl.py doctor

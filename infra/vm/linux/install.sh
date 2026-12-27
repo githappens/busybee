@@ -4,7 +4,7 @@
 # Usage: install.sh <flake dir> <configuration> <authorized_keys> <host key>
 set -euo pipefail
 flake=$1 config=$2 authorized=$3 hostkey=$4
-disk=/dev/sda
+disk=/dev/vda
 
 [ -b "$disk" ] || { echo "install.sh: $disk is not a block device" >&2; exit 1; }
 if lsblk -no PARTTYPE "$disk" | grep -q .; then

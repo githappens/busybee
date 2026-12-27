@@ -7,13 +7,19 @@
 
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = false;
-  boot.initrd.availableKernelModules = [ "ahci" "sd_mod" "sr_mod" "virtio_pci" "virtio_net" ];
+  boot.initrd.availableKernelModules = [ "virtio_pci" "virtio_blk" "virtio_net" ];
+  # The display the controller captures when the guest answers nothing else.
+  boot.kernelModules = [ "virtio_gpu" ];
+  boot.consoleLogLevel = 4;
 
   fileSystems."/" = { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; };
   fileSystems."/boot" = { device = "/dev/disk/by-label/BOOT"; fsType = "vfat"; options = [ "umask=0077" ]; };
 
   networking.hostName = "busybee-lab";
   networking.useDHCP = true;
+  # Every clone has the baseline's machine id, and a client id derived from it
+  # would give two workers one address: identify by the clone's own MAC.
+  networking.dhcpcd.extraConfig = "clientid";
 
   services.openssh = {
     enable = true;

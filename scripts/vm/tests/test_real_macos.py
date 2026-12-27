@@ -1,10 +1,9 @@
-"""macOS verification against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""macOS verification against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml with its promoted Linux and macOS
 baselines (see infra/vm/local.example.toml). Each named test of #78 runs here
-at this checkout's HEAD. Every lease and worker a test takes is released or
-destroyed through the controller; the macOS slot guest itself is kept, as in
-routine use. CI has no Parallels and skips.
+at this checkout's HEAD. Every worker a test takes is destroyed
+through the controller. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -48,17 +47,16 @@ def registry():
 
 
 def active():
-    """Runs holding a worker or the macOS slot."""
-    return {e["run_id"] if e["role"] == "worker" else e["holder"] for e in registry().values()
-            if e["role"] == "worker" or e["role"] == "slot" and e.get("holder")}
+    """Runs holding a worker."""
+    return {e["run_id"] for e in registry().values() if e["role"] == "worker"}
 
 
 def checkout():
-    user = tomllib.loads(CONFIG.read_text())["templates"]["macos"]["user"]
+    user = json.loads((REPO / "infra/vm/macos/baseline.json").read_text())["user"]
     return f"/Users/{user}/busybee"
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealMacTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(active(), set(), "a worker or lease is already active; destroy it first")
@@ -83,11 +81,10 @@ class RealMacTests(unittest.TestCase):
 
     def test_macos_template_validates_unattended_capabilities(self):
         manifest = json.loads((STATE / "templates" / "macos" / "manifest.json").read_text())
-        self.assertNotIn("linked", manifest["clone_modes"])
         result = vmctl("template", "validate", "macos", "--candidate", manifest["candidate"])
         self.assertEqual(result["status"], "success", result["findings"])
         self.assertEqual({c["status"] for c in result["data"]["checks"].values()}, {"pass"})
-        # The routine cycle, twice, with nobody at the guest: lease (restore, boot,
+        # The routine cycle, twice, with nobody at the guest: create (clone, boot,
         # transfer), command access, a PTY, the console, a reset and a release.
         for _ in range(2):
             run_id = self.lease()
@@ -128,7 +125,7 @@ class RealMacTests(unittest.TestCase):
         again = vmctl("scenario", run_id, "umask-startup", "--mode", "prepared")
         self.assertIn(again["status"], ("success", "product_failure"), again["findings"])
         self.release(run_id)
-        # The next holder's grant restores the guest too.
+        # The next run's own clone starts clean too.
         clean(self.lease())
 
     def test_verification_uses_same_revision_on_both_platforms(self):

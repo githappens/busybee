@@ -1,9 +1,9 @@
-"""Worker acceptance against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Worker acceptance against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml and its promoted Linux baseline. Every
 worker a test creates is destroyed through the controller. The retained-baseline
 test promotes a freshly built candidate, so it leaves a new baseline in place of
-the old one. CI has no Parallels and skips.
+the old one. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -19,6 +19,8 @@ REPO = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("BUSYBEE_VM_LAB_ROOT") or REPO).resolve()
 VMCTL = REPO / "scripts" / "vm" / "vmctl.py"
 STATE = ROOT / "build" / "vm"
+sys.path.insert(0, str(REPO / "scripts" / "vm"))
+from lab_host import host_vms  # noqa: E402
 REAL = os.environ.get("BUSYBEE_VM_LAB") == "1"
 BUILD_S = "3600"
 
@@ -41,16 +43,11 @@ def registry():
     return json.loads((STATE / "registry.json").read_text())["vms"]
 
 
-def host_vms():
-    listed = subprocess.run(["prlctl", "list", "--all", "--json"], capture_output=True, text=True, check=True)
-    return {"{" + vm["uuid"].strip("{}") + "}": vm["status"] for vm in json.loads(listed.stdout)}
-
-
 def manifest():
     return json.loads((STATE / "templates" / "linux" / "manifest.json").read_text())
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealWorkerTests(unittest.TestCase):
     def create(self):
         result = vmctl("worker", "create", "linux", "--revision", head())
@@ -130,15 +127,13 @@ class RealWorkerTests(unittest.TestCase):
         record = json.loads((STATE / "runs" / run_id / "worker.json").read_text())
         changed = self.exec(run_id, "sh", "-c", "touch /root/state-marker && echo x >> README.md")
         self.assertEqual(changed["status"], "success", changed["findings"])
-        sys.path.insert(0, str(REPO / "scripts" / "vm"))
-        import parallels
-        import registry as owned
-        extra = parallels.Parallels("prlctl", "prlsrvctl", owned=owned.Registry(STATE)).snapshot(vm, "agent snapshot")
-
+        disk = STATE / "tart" / "vms" / vm / "disk.img"
+        used = disk.stat().st_ino
         result = vmctl("worker", "reset", run_id)
         self.assertEqual(result["status"], "success", result["findings"])
-        self.assertEqual(result["data"]["restored_snapshot_id"], record["reset_snapshot_id"])
-        self.assertNotEqual(result["data"]["restored_snapshot_id"], extra)
+        self.assertEqual(result["data"]["restored_image"], record["image"])
+        self.assertEqual(record["image"], manifest()["image"])
+        self.assertNotEqual(disk.stat().st_ino, used, "the worker kept its used disk")
         after = self.exec(run_id, "sh", "-c", "test ! -e /root/state-marker && git diff --quiet && git rev-parse HEAD")
         self.assertEqual(after["status"], "success", self.output(after, "stderr"))
         self.assertEqual(self.output(after).decode().strip(), head())
@@ -151,9 +146,9 @@ class RealWorkerTests(unittest.TestCase):
         gone = vmctl("inspect", run_id)
         self.assertNotIn(int(pid), [p["pid"] for p in gone["data"]["processes"]])
 
-        owned = {e["vm_id"] for e in registry().values()}
+        owned = set(registry())
         before_registry = registry()
-        before_vms = {k: v for k, v in host_vms().items() if k in owned}
+        before_vms = {k: v for k, v in host_vms(ROOT).items() if k in owned}
         baseline = manifest()
         targets = [baseline["candidate"], "../registry", f"busybee-lab-{run_id}", "r-20200101T000000Z-000000"]
         for target in targets:
@@ -167,7 +162,7 @@ class RealWorkerTests(unittest.TestCase):
             with self.subTest(pid=pid):
                 self.assertIn("pid_invalid", codes(vmctl("signal", run_id, "KILL", pid)))
         self.assertEqual(registry(), before_registry)
-        self.assertEqual({k: v for k, v in host_vms().items() if k in owned}, before_vms)
+        self.assertEqual({k: v for k, v in host_vms(ROOT).items() if k in owned}, before_vms)
 
     def test_failed_export_retains_worker(self):
         run_id = self.create()
@@ -184,13 +179,13 @@ class RealWorkerTests(unittest.TestCase):
         self.assertTrue(result["data"]["missing"])
         self.assertIn(vm, registry())
         record = json.loads((STATE / "runs" / run_id / "worker.json").read_text())
-        self.assertEqual(host_vms()[record["vm_id"]], "stopped")
+        self.assertEqual(host_vms(ROOT)[record["worker"]], "stopped")
 
         # Collection works again: the retained worker is collected and removed.
         result = vmctl("worker", "destroy", run_id)
         self.assertEqual(result["status"], "success", result["findings"])
         self.assertNotIn(vm, registry())
-        self.assertNotIn(record["vm_id"], host_vms())
+        self.assertNotIn(record["worker"], host_vms(ROOT))
 
         # A second full create/build/export/dispose cycle.
         second = self.create()
@@ -213,15 +208,15 @@ class RealWorkerTests(unittest.TestCase):
         self.assertEqual(kept["status"], "success", kept["findings"])
         self.assertIn("retained_in_use", codes(kept))
         self.assertIn(old["candidate"], kept["data"]["kept"])
-        self.assertIn(old["vm_id"], host_vms())
+        self.assertIn(old["image"], host_vms(ROOT))
 
         self.assertEqual(vmctl("worker", "destroy", run_id)["status"], "success")
         pruned = vmctl("template", "prune", "linux")
         self.assertEqual(pruned["status"], "success", pruned["findings"])
         self.assertIn(old["candidate"], pruned["data"]["pruned"])
-        self.assertNotIn(old["vm_id"], host_vms())
+        self.assertNotIn(old["image"], host_vms(ROOT))
         retained = json.loads((STATE / "templates" / "linux" / "retained.json").read_text())
-        self.assertNotIn(old["vm_id"], [b["vm_id"] for b in retained])
+        self.assertNotIn(old["image"], [b["image"] for b in retained])
         self.assertEqual(manifest()["candidate"], candidate)
 
 

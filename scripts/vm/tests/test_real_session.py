@@ -1,4 +1,4 @@
-"""Issue sessions against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Issue sessions against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Runs the named tests of the issue-agent integration in real Linux workers at
 this checkout's HEAD, the way the lab dispatcher does: the controller runs from
@@ -7,7 +7,7 @@ turns are `session agent` processes whose command runs in the worker, and the
 issue workspace is a scratch clone whose origin is a local bare repository.
 Pull-request operations go to a fake `gh`; nothing reaches GitHub. Every
 attempt is closed through `session end`, which destroys its worker. CI has no
-Parallels and skips.
+lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -46,7 +46,7 @@ def workers():
     return {e["run_id"] for e in registry().values() if e["role"] == "worker"}
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealSessionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

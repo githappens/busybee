@@ -20,11 +20,12 @@ import contracts
 import gate
 import guest
 import macos
-import parallels
 import registry
 import scenario
 import session
+import smoke
 import supervisor
+import tart
 import template
 import terminal_ops
 import verify
@@ -34,15 +35,14 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = contracts.STATE_ROOT / "local.toml"
 EXIT_OK, EXIT_FAILED, EXIT_UNSUPPORTED = 0, 1, 3
 
-# Documented install location, used only when the tool is not on PATH and the
-# config names no path. Reported as the source so the choice is visible.
-APP_BUNDLE = Path("/Applications/Parallels Desktop.app/Contents/MacOS")
+# The Tart release the lab is written against, and where infra/vm/install-tart.sh
+# puts it. A Tart on PATH belongs to the user and is never used.
+TART_PIN = json.loads((REPO / "infra/vm/tart.json").read_text())
+TART_APP = Path("build/host-tools/tart") / TART_PIN["version"] / "tart.app/Contents/MacOS/tart"
+
 
 class Host:
     """Read-only facts about the machine running the controller."""
-
-    def which(self, name):
-        return shutil.which(name)
 
     def executable(self, path):
         return os.path.isfile(path) and os.access(path, os.X_OK)
@@ -97,41 +97,33 @@ def load_config(path, repo, findings):
     return None if errors else config
 
 
-def resolve_tool(name, config, host, findings):
-    explicit = (config or {}).get("parallels", {}).get(name)
-    if explicit:
-        if host.executable(explicit):
-            return explicit, "config"
-        findings.append(contracts.finding("tool_missing", f"the configured {name} is not an executable file"))
-        return None, None
-    found = host.which(name)
-    if found:
-        return found, "PATH"
-    bundled = APP_BUNDLE / name
-    if host.executable(str(bundled)):
-        return str(bundled), "app bundle"
-    findings.append(contracts.finding("tool_missing", f"{name} is not on PATH or in the Parallels Desktop "
-                                      "app bundle; set [parallels] in the local config"))
+def resolve_tart(repo, config, host, findings):
+    """The Tart executable: the config's, or the pinned release under build/host-tools."""
+    explicit = (config or {}).get("tart", {}).get("path")
+    path = explicit or str(repo / TART_APP)
+    if host.executable(path):
+        return path, "config" if explicit else "pinned release"
+    findings.append(contracts.finding("tool_missing", "the configured tart is not an executable file" if explicit else
+                                      f"Tart {TART_PIN['version']} is not installed for the lab; run "
+                                      "infra/vm/install-tart.sh, or set [tart] path in the local config"))
     return None, None
 
 
-def check_parallels(adapter, findings):
+def make_tart(tool, config, repo, runner=tart.run, owned=None):
+    return tart.Tart(tool, contracts.state_dir(config, repo) / "tart", runner, owned=owned)
+
+
+def check_tart(adapter, findings):
+    """The lab's VMs by name, or None when Tart does not answer."""
     try:
-        version = adapter.query(["--version"]).split()[2]
-        server = json.loads(adapter.query(["info", "--json"], tool="prlsrvctl"))
-        vms = json.loads(adapter.query(["list", "--all", "--json"]))
-    except (parallels.ParallelsError, ValueError, IndexError) as err:
-        findings.append(contracts.finding("parallels_unavailable", f"Parallels did not answer a query: {err}"))
+        version, vms = adapter.version(), adapter.vms()
+    except (tart.TartError, ValueError, KeyError) as err:
+        findings.append(contracts.finding("tart_unavailable", f"Tart did not answer a query: {err}"))
         return None, None
-    license_state = server.get("License", {}).get("state", "unknown")
-    signed_in = server.get("Signed In") == "yes"
-    if license_state != "valid":
-        findings.append(contracts.finding("parallels_not_authorized", f"Parallels license is {license_state}"))
-    if not signed_in:
-        findings.append(contracts.finding("parallels_signed_out", "no Parallels account is signed in; "
-                                          "unattended operations may stop at a sign-in prompt", "warning"))
-    info = {"version": version, "license": license_state, "signed_in": signed_in, "vm_count": len(vms)}
-    return info, {parallels.braced(vm["uuid"]) for vm in vms}
+    if version != TART_PIN["version"]:
+        findings.append(contracts.finding("tool_version", f"tart is {version}; the lab is pinned to "
+                                          f"{TART_PIN['version']}"))
+    return {"version": version, "vm_count": len(vms)}, vms
 
 
 def check_resources(repo, config, host, findings):
@@ -149,13 +141,12 @@ def check_resources(repo, config, host, findings):
 def check_concurrency(config, available, findings):
     """The resources every worker active at once needs: the configured number
     of Linux workers and, when configured, the macOS slot, each with the
-    [worker] allocation. The slot guest's disk is its baseline's own, so it
-    adds no storage. Workers are admitted one at a time against the host, so
+    [worker] allocation. Workers are admitted one at a time against the host, so
     a peak beyond it is a warning, not a failure."""
     cap, allocation = contracts.linux_workers(config), config["worker"]
     slot = 1 if "macos" in config.get("templates", {}) else 0
     peak = {"cpus": (cap + slot) * allocation["cpus"], "memory_mib": (cap + slot) * allocation["memory_mib"],
-            "storage_gib": cap * allocation["storage_gib"]}
+            "storage_gib": (cap + slot) * allocation["storage_gib"]}
     for key, need in peak.items():
         if need > available[key]:
             findings.append(contracts.finding("concurrency_exceeds_host", f"{cap} Linux worker(s)"
@@ -179,28 +170,23 @@ def check_template(repo, name, entry, config, adapter, vms, findings):
     if errors:
         findings.append(contracts.finding("baseline_invalid", f"{display(path, repo)}: {'; '.join(errors)}"))
         return {"state": "invalid"}
-    summary = {"os": manifest["os"], "arch": manifest["arch"], "clone_modes": manifest["clone_modes"],
+    summary = {"os": manifest["os"], "arch": manifest["arch"],
                "provisioning_revision": manifest["provisioning_revision"]}
-    # Present, but not for the configured clone strategy: not a worker source.
-    strategy = contracts.clone_strategy(config, name)
-    eligible = strategy in manifest["clone_modes"]
-    if not eligible:
-        findings.append(contracts.finding("clone_mode_unsupported", f"clone_strategy {strategy} "
-                                          f"was not validated for the {name} baseline ({', '.join(manifest['clone_modes'])})"))
     if vms is None:
         return {**summary, "state": "unverified"}
-    snapshots = {}
-    if manifest["vm_id"] in vms:
-        try:
-            snapshots = json.loads(adapter.query(["snapshot-list", manifest["vm_id"], "--json"]) or "{}")
-        except (parallels.ParallelsError, ValueError) as err:
-            findings.append(contracts.finding("parallels_unavailable", f"cannot list {name} snapshots: {err}"))
-            return {**summary, "state": "unverified"}
-    if manifest["snapshot_id"] not in snapshots:
-        findings.append(contracts.finding("baseline_missing", f"the recorded {name} baseline VM or snapshot "
-                                          "no longer exists in Parallels"))
+    if manifest["image"] not in vms:
+        findings.append(contracts.finding("baseline_missing", f"the recorded {name} baseline VM no longer exists"))
         return {**summary, "state": "missing"}
-    return {**summary, "state": "ready" if eligible else "ineligible"}
+    try:
+        modified = adapter.fingerprint(manifest["image"]) != manifest["image_id"]
+    except tart.TartError as err:
+        findings.append(contracts.finding("baseline_missing", str(err)))
+        return {**summary, "state": "missing"}
+    if modified:
+        findings.append(contracts.finding("baseline_modified", f"the {name} baseline VM changed since it was built; "
+                                          "build, validate and promote a new one"))
+        return {**summary, "state": "ineligible"}
+    return {**summary, "state": "ready"}
 
 
 # Controller operations an issue session may rely on; lab dispatch requires
@@ -209,25 +195,26 @@ CAPABILITIES = ("session", "exec", "terminal", "scenario", "inspect", "signal", 
                 "verify", "gate")
 
 
-def doctor(repo, config_path, host, runner=parallels.run):
+def doctor(repo, config_path, host, runner=tart.run):
     """Read-only preflight. Starts, creates and changes nothing."""
     findings = []
     config = load_config(config_path, repo, findings)
-    prlctl, prlctl_source = resolve_tool("prlctl", config, host, findings)
-    prlsrvctl, prlsrvctl_source = resolve_tool("prlsrvctl", config, host, findings)
+    if (host.os_name(), host.arch()) != ("Darwin", "arm64"):
+        findings.append(contracts.finding("host_unsupported", "lab VMs need macOS on Apple Silicon"))
+    tool, tool_source = resolve_tart(repo, config, host, findings)
     data = {"host": {"os": host.os_name(), "arch": host.arch()},
-            "tools": {"prlctl": prlctl_source or "missing", "prlsrvctl": prlsrvctl_source or "missing"},
+            "tools": {"tart": tool_source or "missing"},
             "config": {"path": display(config_path, repo), "valid": config is not None},
             "controller": {"capabilities": list(CAPABILITIES)}}
 
     adapter, vms = None, None
-    if prlctl and prlsrvctl:
-        adapter = parallels.Parallels(prlctl, prlsrvctl, runner)
-        data["parallels"], vms = check_parallels(adapter, findings)
+    if tool and config:
+        adapter = make_tart(tool, config, repo, runner)
+        data["tart"], vms = check_tart(adapter, findings)
     data["host"]["available"] = check_resources(repo, config, host, findings)
 
     if config:
-        data["config"].update({"clone_strategy": config["clone_strategy"], "deadlines": config["deadlines"],
+        data["config"].update({"deadlines": config["deadlines"],
                                "budget": config["budget"],
                                "concurrency": {"linux_workers": contracts.linux_workers(config)},
                                "peak": check_concurrency(config, data["host"]["available"], findings)})
@@ -244,7 +231,7 @@ def doctor(repo, config_path, host, runner=parallels.run):
 
 
 def connect(repo, args, host, operation):
-    """The config, owned registry and Parallels adapter an operation needs, or
+    """The config, owned registry and Tart adapter an operation needs, or
     the result explaining why there are none."""
     findings = []
     config = load_config(args.config, repo, findings)
@@ -253,12 +240,21 @@ def connect(repo, args, host, operation):
         findings.append(contracts.finding("config_invalid", f"no [templates.{name}] in the local config"))
     if findings:
         return None, contracts.result(operation, "environment_failure", "cannot run without a valid config", findings)
-    prlctl, _ = resolve_tool("prlctl", config, host, findings)
-    prlsrvctl, _ = resolve_tool("prlsrvctl", config, host, findings)
+    tool, _ = resolve_tart(repo, config, host, findings)
     if findings:
-        return None, contracts.result(operation, "environment_failure", "Parallels tools are missing", findings)
+        return None, contracts.result(operation, "environment_failure", "Tart is missing", findings)
     reg = registry.Registry(contracts.state_dir(config, repo))
-    return (config, reg, parallels.Parallels(prlctl, prlsrvctl, owned=reg)), None
+    try:
+        reg.entries()
+    except json.JSONDecodeError as err:
+        return None, contracts.result(operation, "environment_failure", "the lab state cannot be used", [
+            contracts.finding("registry_invalid", f"{reg.path} is damaged ({err}); the VMs it named are still under "
+                              f"{reg.path.parent / 'tart'}")])
+    except ValueError as err:
+        return None, contracts.result(operation, "environment_failure", "the lab state cannot be used", [
+            contracts.finding("registry_invalid", f"{err}; state of an earlier controller is not converted: remove "
+                              "its VMs with that controller, then start from an empty state directory")])
+    return (config, reg, make_tart(tool, config, repo, owned=reg)), None
 
 
 def template_operation(repo, args, host):
@@ -266,25 +262,31 @@ def template_operation(repo, args, host):
     ready, failed = connect(repo, args, host, operation)
     if failed:
         return failed
-    config, reg, prl = ready
+    config, reg, tarts = ready
     state = contracts.state_dir(config, repo)
     if args.action == "promote":
         return template.promote(state, args.name, args.candidate)
     if args.action == "prune":
-        return template.prune(state, args.name, prl, reg)
-    lab = (macos.MacLab if args.name == "macos" else template.Lab)(REPO, config, prl, reg, root=repo)
-    if args.action == "build":
-        return lab.build(args.name, args.arch)
-    return lab.validate(args.name, args.candidate)
+        return template.prune(state, args.name, tarts, reg)
+    lab = (macos.MacLab if args.name == "macos" else template.Lab)(REPO, config, tarts, reg, root=repo)
+    def work():
+        return lab.build(args.name, args.arch) if args.action == "build" else lab.validate(args.name, args.candidate)
+    if args.name != "macos":
+        return work()
+    try:  # the lab runs one macOS guest at a time
+        with worker.Workers(REPO, config, tarts, reg, host.free_storage_gib, root=repo).hold_slot(operation):
+            return work()
+    except worker.Refused as err:
+        return contracts.result(operation, "environment_failure", str(err), [contracts.finding(err.code, str(err))])
 
 
 def worker_operation(repo, args, host, operation):
     ready, failed = connect(repo, args, host, operation)
     if failed:
         return failed
-    config, reg, prl = ready
+    config, reg, tarts = ready
     state = contracts.state_dir(config, repo)
-    workers = worker.Workers(REPO, config, prl, reg, host.free_storage_gib,
+    workers = worker.Workers(REPO, config, tarts, reg, host.free_storage_gib,
                              supervise=lambda run_id, lease=None: supervisor.ensure(
                                  state, run_id, supervisor.argv(REPO, args.config, run_id, repo), lease=lease),
                              slot_wait_s=getattr(args, "wait", None), root=repo)
@@ -296,6 +298,17 @@ def worker_operation(repo, args, host, operation):
             return None
         if operation == "worker create":
             return workers.create(args.name, args.revision, args.patch)
+        if operation == "smoke":
+            return smoke.two_guests(workers, workers._source(args.revision, None)["revision"])
+        if operation == "probe":
+            manifest, problems = workers.usable_baseline(args.name)
+            if problems:
+                return contracts.result(operation, "environment_failure", "baseline is not usable", problems)
+            lab = (macos.MacLab if args.name == "macos" else template.Lab)(REPO, config, tarts, reg, root=repo)
+            if args.name != "macos":
+                return smoke.vsock(lab, args.name, manifest)
+            with workers.hold_slot("probe"):  # the lab runs one macOS guest at a time
+                return smoke.vsock(lab, args.name, manifest)
         if operation == "verify":
             revision = workers._source(args.revision, args.patch)["revision"]
             return verify.run(verify.WorkerOps(workers), args.platform or list(contracts.GUEST_OS), revision,
@@ -343,7 +356,7 @@ def worker_operation(repo, args, host, operation):
         return contracts.result(operation, "environment_failure", "refused", [contracts.finding(err.code, str(err))])
     except template.DeadlineExceeded as err:
         return contracts.result(operation, "timeout", "deadline passed", [contracts.finding("deadline", str(err))])
-    except (guest.GuestError, parallels.ParallelsError) as err:
+    except (guest.GuestError, tart.TartError) as err:
         return contracts.result(operation, "environment_failure", "the worker did not answer",
                                 [contracts.finding("worker_unreachable", str(err))])
 
@@ -365,10 +378,8 @@ def summary(result):
     lines = [f"{result['operation']}: {result['status']} ({result['summary']})"]
     lines += [f"  {f['severity']:<7} {f['code']}: {f['message']}" for f in result["findings"]]
     data = result["data"]
-    if "parallels" in data and data["parallels"]:
-        p = data["parallels"]
-        lines.append(f"  parallels {p['version']}, license {p['license']}, "
-                     f"{'signed in' if p['signed_in'] else 'signed out'}, {p['vm_count']} VM(s) on the host")
+    if data.get("tart"):
+        lines.append(f"  tart {data['tart']['version']}, {data['tart']['vm_count']} lab VM(s)")
     if "available" in data.get("host", {}):
         a = data["host"]["available"]
         lines.append(f"  host {data['host']['os']} {data['host']['arch']}: {a['cpus']} cpus, "
@@ -420,12 +431,12 @@ def parser():
     workers = ops.add_parser("worker", help="create, reset and destroy owned workers") \
         .add_subparsers(dest="action", required=True)
     create = workers.add_parser("create", parents=[common],
-                                help="clone the promoted baseline; macos: wait for and lease the macOS slot")
+                                help="clone the promoted baseline; macos: wait for the macOS slot first")
     create.add_argument("--revision", required=True, help="commit to check out in the worker")
     create.add_argument("--patch", type=Path, help="patch applied on top of the revision")
     create.add_argument("--wait", type=seconds, help="seconds to wait in line for a free Linux worker or the "
                         "macOS slot; default deadlines.run")
-    workers.add_parser("reset", parents=[target], help="collect, then restore the recorded baseline")
+    workers.add_parser("reset", parents=[target], help="collect, then clone the recorded baseline again")
     workers.add_parser("destroy", parents=[target], help="collect, then delete the clone")
     run = ops.add_parser("exec", parents=[target], help="run argv in a worker: exec RUN_ID --cwd DIR -- ARGV...")
     run.add_argument("--cwd", required=True)
@@ -451,6 +462,11 @@ def parser():
     check.add_argument("--platform", action="append", choices=contracts.GUEST_OS,
                        help="a required platform; repeatable; default all")
     check.add_argument("--config", type=Path, help="default: build/vm/local.toml under --root")
+    two = ops.add_parser("smoke", help="two Linux workers with a broker each; one is interrupted and replaced")
+    two.add_argument("--revision", default="HEAD", help="commit to run; default HEAD")
+    two.add_argument("--config", type=Path, help="default: build/vm/local.toml under --root")
+    ops.add_parser("probe", parents=[common], help="reach a disposable guest over vsock with its network down, "
+                   "before and after a suspend and restore")
     evidence_gate = ops.add_parser("gate", help="verify (or reuse) a candidate and its base on every platform, "
                                    "and judge them as a fix of an issue")
     evidence_gate.add_argument("--issue", type=int, required=True, help="the issue the candidate fixes")

@@ -3,10 +3,10 @@
 See docs/design/agent-lab.md §Evidence required for a verified fix. Raw evidence
 stays under the run directory. `export` writes a separate copy for publishing:
 environment values outside ENV_ALLOWLIST, credentials, machine paths, the
-user and host names, IP and MAC addresses, and VM, snapshot and run identities
+user and host names, IP and MAC addresses, and VM, image and run identities
 are replaced by labelled placeholders. Exit codes, timings, argv and logs keep
 their meaning. Binary artifacts cannot be scanned, so they are listed by
-digest instead of copied: commit bundles and the Parallels screenshots under
+digest instead of copied: commit bundles and the display screenshots under
 `console/`.
 
 Terminal images are different: they are rendered from text. A terminal's
@@ -44,8 +44,8 @@ PATTERNS = (
     ("private-key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
     ("token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}"
                          rb"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,})")),
-    ("vm-id", re.compile(rb"\{?\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b\}?")),
-    ("mac", re.compile(rb"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b|\b001[Cc]42[0-9A-Fa-f]{6}\b")),
+    ("uuid", re.compile(rb"\{?\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b\}?")),
+    ("mac", re.compile(rb"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")),
     ("ip", re.compile(rb"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")),
     ("home", re.compile(rb"/(?:Users|home)/[^/\s\"']+")),
 )
@@ -111,11 +111,9 @@ def literals(repo, state, record, code=None):
     values = {str(Path(repo)): "repo", str(Path(repo).resolve()): "repo", str(Path(state)): "state",
               str(Path(state).resolve()): "state", str(Path.home()): "home",
               getpass.getuser(): "user", socket.gethostname(): "host", socket.gethostname().split(".")[0]: "host",
-              record["worker"]: "vm-name", record["run_id"]: "run-id", record["candidate"]: "baseline"}
+              record["worker"]: "vm-name", record["image"]: "baseline-vm", record["run_id"]: "run-id", record["candidate"]: "baseline"}
     if code is not None:
         values.update({str(Path(code)): "repo", str(Path(code).resolve()): "repo"})
-    for key in ("vm_id", "baseline_vm_id", "snapshot_id", "reset_snapshot_id"):
-        values[record[key]] = "vm-id"
     # The account a macOS baseline's key logs into (NixOS guests use root).
     candidate = Path(state) / "templates" / record["template"] / "candidates" / record["candidate"] / "candidate.json"
     user = json.loads(candidate.read_text()).get("guest_user") if candidate.is_file() else None
@@ -131,7 +129,7 @@ def export(repo, state, record, code=None):
     redact = Redactor({**_secrets(rdir), **literals(repo, state, record, code)})
     shutil.rmtree(out, ignore_errors=True)
     files, withheld = {}, {}
-    summary = {k: record[k] for k in ("template", "clone_strategy", "allocation", "source", "status", "created_at",
+    summary = {k: record[k] for k in ("template", "allocation", "source", "status", "created_at",
                                       "deadline")}
     sources = [p for p in sorted(rdir.rglob("*")) if p.is_file() and out not in p.parents
                and p.parent.name not in ("checkpoint.tmp", "checkpoint.old")]

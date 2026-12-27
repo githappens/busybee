@@ -4,7 +4,7 @@ See docs/design/agent-lab.md §Run an issue from reproduction to review,
 §Controller interface and §Bound execution and preserve failures. A worker is
 claimed in the registry, naming the baseline it depends on, before its clone
 exists, and its record (contracts.worker_errors) is written before any guest
-work. Reset restores the snapshot recorded at creation, never the newest one.
+work. Reset clones the baseline recorded at creation again, never the newest one.
 Reset and destroy collect first; a failed collection keeps the clone, stopped,
 and reports what is missing. Guest commands are queued here and run by the
 run's supervisor (supervisor.py), which enforces their deadlines whether or not
@@ -32,8 +32,8 @@ import evidence
 import guest
 import lease
 import macos
-import parallels
 import screen
+import tart
 import template
 
 # Seconds between admission attempts while a Linux creation waits in line;
@@ -49,6 +49,8 @@ EXEC_NAME = re.compile(r"^\d{4}$")
 BINARIES = ("busybee", "bzb", "bzbd")
 STREAMS = ("stdout", "stderr")
 POLL_S = 1
+# How long a reset waits for the macOS slot's lock when a waiter is looking at it.
+RETAKE_S = 10
 # Run files that are evidence; anything else there is controller bookkeeping.
 EVIDENCE_FILES = ("command.json", "result.json", "stdout", "stderr", "source.json", "commits.bundle",
                   "worktree.diff")
@@ -240,14 +242,14 @@ def parse_processes(text):
 
 
 class Workers(template.Lab):
-    """Worker operations against Parallels. `free_gib(path)` measures host
+    """Worker operations against Tart VMs. `free_gib(path)` measures host
     storage; `connect` returns command access to a running worker;
     `supervise(run_id)` makes sure the run's supervisor is alive. Tests
     substitute them, and the clock and sleep that waits use."""
 
-    def __init__(self, repo, config, prl, reg, free_gib, connect=None, supervise=None, clock=time.time,
+    def __init__(self, repo, config, tarts, reg, free_gib, connect=None, supervise=None, clock=time.time,
                  sleep=time.sleep, slot_wait_s=None, root=None):
-        super().__init__(repo, config, prl, reg, root=root)
+        super().__init__(repo, config, tarts, reg, root=root)
         # Where revisions come from: the lab checkout, or an issue session's workspace.
         self.source_repo = self.root
         # Refs the source bundle also carries. A bare revision is no ref, so a
@@ -266,30 +268,22 @@ class Workers(template.Lab):
 
     # Ownership and records
 
-    def vm_for(self, run_id):
-        """The VM a run works in: its own clone, or the macOS slot while it holds the lease."""
-        return next((n for n, e in self.reg.entries().items() if e["role"] == "slot" and e.get("holder") == run_id),
-                    contracts.worker_name(run_id))
-
     def claimed(self, run_id):
-        entry = self.reg.get(self.vm_for(run_id))
-        return entry is not None and (entry["role"] == "worker" and entry["run_id"] == run_id
-                                      or entry["role"] == "slot" and entry.get("holder") == run_id)
+        entry = self.reg.get(contracts.worker_name(run_id))
+        return entry is not None and entry["role"] == "worker" and entry["run_id"] == run_id
 
     def _owned(self, run_id, need_record=True):
-        """The registry entry and record of a worker this controller created
-        or, on macOS, of the slot this run holds."""
+        """The VM and record of a worker this controller created."""
         if not contracts.valid_run_id(run_id):
             raise Refused("target_invalid", f"{run_id!r} is not a run id")
-        vm = self.vm_for(run_id)
-        entry = self.reg.get(vm)
+        vm = contracts.worker_name(run_id)
         if not self.claimed(run_id):
             raise Refused("target_not_owned", f"no registered worker for run {run_id}")
         record = _load(run_dir(self.state, run_id) / "worker.json")
         if record is None and need_record:
             raise Refused("worker_incomplete", f"worker {run_id} was never fully created; destroy it")
-        if record is not None and record["vm_id"] != entry["vm_id"]:
-            raise Refused("target_not_owned", f"worker {run_id}'s record and registry disagree on its VM")
+        if record is not None and record["worker"] != vm:
+            raise Refused("target_not_owned", f"worker {run_id}'s record names another VM")
         return vm, record
 
     def _save(self, record):
@@ -342,19 +336,14 @@ class Workers(template.Lab):
 
     def _running(self, vm):
         try:
-            return self.prl.info(vm)["state"] != "stopped"
-        except parallels.ParallelsError:
+            return self.tart.info(vm)["state"] != "stopped"
+        except tart.TartError:
             return False
-
-    def _host_vms(self):
-        """Every VM Parallels lists, by id, with its name: a read-only query."""
-        return {parallels.braced(vm["uuid"]): vm["name"] for vm in json.loads(self.prl.query(["list", "--all", "--json"]))}
 
     def _gone(self, vm):
         """Whether a claimed worker's VM no longer exists, as after a destroy
         that died between the delete and the release."""
-        vm_id, listed = self.reg.get(vm)["vm_id"], self._host_vms()
-        return vm_id not in listed if vm_id else vm not in listed.values()
+        return vm not in self.tart.vms()
 
     # Guest access
 
@@ -369,9 +358,9 @@ class Workers(template.Lab):
     def checkout(self, record):
         return macos.checkout(self._guest_user(record)) if record["template"] == "macos" else CHECKOUT
 
-    def _ssh(self, record, info, deadline):
+    def _ssh(self, record, deadline):
         cdir = template.candidate_dir(self.state, record["template"], record["candidate"])
-        ip = guest.wait_for_lease(info["mac"], deadline)
+        ip = self.lease(record["worker"], deadline)
         known = run_dir(self.state, record["run_id"]) / "known_hosts"
         known.write_text(f"{ip} {' '.join((cdir / 'host.pub').read_text().split()[:2])}\n")
         g = guest.Guest(ip, cdir / "access", known, user=self._guest_user(record),
@@ -384,12 +373,12 @@ class Workers(template.Lab):
 
     def _guest(self, record, boot=False):
         vm = record["worker"]
-        info = self.prl.info(vm)
-        if info["state"] != "running":
+        state = self.tart.info(vm)["state"]
+        if state != "running":
             if not boot:
-                raise Refused("worker_stopped", f"worker {record['run_id']} is {info['state']}")
-            self.prl.start_reporting(vm)
-        return self.connect(record, info, self._until(self.config["deadlines"]["command"]))
+                raise Refused("worker_stopped", f"worker {record['run_id']} is {state}")
+            self.tart.start(vm)
+        return self.connect(record, self._until(self.config["deadlines"]["command"]))
 
     def _transfer(self, g, record):
         """The recorded revision with its history and tags, as a guest-local checkout."""
@@ -413,18 +402,20 @@ class Workers(template.Lab):
 
     def halt(self, record):
         vm = record["worker"]
-        if self.prl.info(vm)["state"] == "stopped":
+        if self.tart.info(vm)["state"] == "stopped":
             return
         try:
             self._remaining()  # with no time left, straight to the kill
-            if record["template"] == "macos":
-                # A macOS guest answers an ACPI request with a dialog: shut it down from inside.
-                self._guest(record).run("sudo -n shutdown -h now", self._bound("command"), check=False)
-                self._wait_state(vm, "stopped", self.config["deadlines"]["command"])
-            else:
-                self._shutdown(vm)
-        except (template.DeadlineExceeded, parallels.ParallelsError, guest.GuestError, Refused):
-            self.prl.stop(vm, kill=True)
+            g = self._guest(record)
+            g.run(self._shutdown_command(record), self._bound("command"), check=False)
+            self._wait_state(vm, "stopped", self.config["deadlines"]["command"])
+        except (template.DeadlineExceeded, tart.TartError, guest.GuestError, Refused):
+            if self._running(vm):
+                self.tart.stop(vm)
+
+    @staticmethod
+    def _shutdown_command(record):
+        return macos.MacLab.SHUTDOWN if record["template"] == "macos" else template.Lab.SHUTDOWN
 
     # Admission and reconciliation
 
@@ -434,29 +425,37 @@ class Workers(template.Lab):
         looked at; no other VM is touched."""
         workers, findings = [], []
         for vm, entry in sorted(self.reg.entries().items()):
-            if entry["role"] == "slot" and entry.get("holder"):
-                run_id = entry["holder"]
-            elif entry["role"] == "worker":
-                run_id = entry["run_id"]
-            else:
+            if entry["role"] == "validation" and self.clock() >= run_deadline(entry):
+                # Its operation is bounded by that deadline and removes it, unless it was killed.
+                notes = self._drop_clone(vm, entry)
+                findings.append(contracts.finding("abandoned_clone", f"{vm} outlived the operation that used it: "
+                                                  + ("; ".join(notes) or "removed"), "warning"))
+            if entry["role"] != "worker":
                 continue
+            run_id = entry["run_id"]
             record = _load(run_dir(self.state, run_id) / "worker.json")
             if record and (record["status"] in ("ready", "provisioning") or self.unfinished(run_id) or
                            record["status"] in contracts.FROZEN_STATES and self._running(vm)):
                 self.supervise(run_id)
                 record = _load(run_dir(self.state, run_id) / "worker.json")
-            item = {"run_id": run_id, "role": entry["role"], "status": record["status"] if record else "claimed",
+            item = {"run_id": run_id, "template": entry["template"], "status": record["status"] if record else "claimed",
                     "allocation": record["allocation"] if record else None, "deadline": entry["deadline"]}
             if record is None:
                 findings.append(contracts.finding("interrupted_create", f"worker {run_id} was claimed but its "
                                                   "creation never recorded it; destroy it", "warning"))
             try:
-                item["vm_state"] = self.prl.info(vm)["state"]
-            except parallels.ParallelsError:
+                item["vm_state"] = self.tart.info(vm)["state"]
+            except tart.TartError:
                 item["vm_state"] = "missing"
-                findings.append(contracts.finding("worker_vm_missing", f"Parallels does not list worker {run_id}'s "
+                findings.append(contracts.finding("worker_vm_missing", f"Tart does not list worker {run_id}'s "
                                                   "VM; destroy releases its claim", "warning"))
             workers.append(item)
+        # The Tart home is the lab's alone. A clone that outlived the controller
+        # that ran it can appear after its claim was released.
+        for vm in sorted(set(self.tart.vms()) - set(self.reg.entries())):
+            findings.append(contracts.finding("vm_unregistered", f"{vm} is no longer claimed and nothing uses it; "
+                                              f"remove it with TART_HOME={self.tart.home} {self.tart.tool} delete {vm}",
+                                              "warning"))
         return workers, findings
 
     def status(self, run_id=None, name=None):
@@ -491,62 +490,62 @@ class Workers(template.Lab):
     # Operations
 
     def usable_baseline(self, name):
-        """The promoted baseline workers of `name` come from and its registered
-        VM, or the findings that make it unusable."""
+        """The promoted baseline workers of `name` come from, or the findings
+        that make it unusable."""
         path = template.manifest_path(self.state, name)
         if not path.is_file():
-            return None, None, [contracts.finding("baseline_missing", f"no promoted {name} baseline")]
+            return None, [contracts.finding("baseline_missing", f"no promoted {name} baseline")]
         manifest = json.loads(path.read_text())
         errors = contracts.manifest_errors(manifest)
-        strategy = contracts.clone_strategy(self.config, name)
         if not errors and manifest["os"] != name:
             errors.append(f"the {name} manifest describes a {manifest['os']} baseline")
-        if not errors and strategy not in manifest["clone_modes"]:
-            errors.append(f"clone_strategy {strategy} was not validated for this baseline")
-        baseline_vm = self.reg.name_for(manifest["vm_id"])
-        if baseline_vm is None:
+        if not errors and not self.reg.owns(manifest["image"]):
             errors.append("the baseline VM is not registered to this controller")
         if errors:
-            return None, None, [contracts.finding("baseline_invalid", "; ".join(errors))]
-        return manifest, baseline_vm, []
+            return None, [contracts.finding("baseline_invalid", "; ".join(errors))]
+        try:
+            self.unmodified(manifest)
+        except (template.BaselineModified, tart.TartError) as err:
+            return None, [contracts.finding(getattr(err, "code", "baseline_missing"), str(err))]
+        return manifest, []
 
     def create(self, name, revision, patch=None):
         op = "worker create"
         if name not in contracts.GUEST_OS:
             return contracts.result(op, "unsupported", f"{name} workers are not provided here", [
                 contracts.finding("template_unsupported", f"workers are {', '.join(contracts.GUEST_OS)}")])
-        manifest, baseline_vm, problems = self.usable_baseline(name)
+        manifest, problems = self.usable_baseline(name)
         if problems:
             return contracts.result(op, "environment_failure", "baseline is not usable", problems)
-        if name == "macos":
-            return self._lease(manifest, baseline_vm, revision, patch)
-        strategy = contracts.clone_strategy(self.config, name)
-        allocation = dict(self.config["worker"])
         run_id = contracts.new_run_id()
-        claimed = self._admit_linux(op, run_id, manifest, baseline_vm, allocation, revision, patch)
-        if claimed["status"] != "success":
-            return claimed
-        vm, rdir, source, expires = (claimed["data"][k] for k in ("worker", "rdir", "source", "deadline"))
-        created = claimed["data"]["created"]
+        if name == "macos":
+            return self._lease(op, run_id, manifest, revision, patch)
+        claimed = self._admit_linux(op, run_id, manifest, revision, patch)
+        return claimed if claimed["status"] != "success" else self._start_worker(op, run_id, manifest, claimed)
+
+    def _start_worker(self, op, run_id, manifest, claimed, lease=None):
+        """Clone, start and fill a claimed worker. `lease` is the held macOS slot."""
+        vm, rdir, source, expires, created = (claimed["data"][k] for k in ("worker", "rdir", "source", "deadline",
+                                                                           "created"))
+        allocation = dict(self.config["worker"])
         record = None
         with locked(self._lock(run_id)):
             try:
-                self.prl.clone(baseline_vm, vm, manifest["snapshot_id"], self.state / "workers", strategy == "linked")
-                info = self.prl.info(vm)
-                self.reg.bind(vm, info["vm_id"])
-                present = sorted(set(info["devices"]) & set(template.HOST_DEVICES))
-                if present:
-                    raise RuntimeError(f"clone has host devices: {', '.join(present)}")
-                self.prl.allocate(vm, allocation["cpus"], allocation["memory_mib"])
-                record = {"schema": contracts.WORKER_SCHEMA, "run_id": run_id, "worker": vm, "vm_id": info["vm_id"],
-                          "template": name, "candidate": manifest["candidate"], "baseline_vm_id": manifest["vm_id"],
-                          "snapshot_id": manifest["snapshot_id"],
-                          "reset_snapshot_id": self.prl.snapshot(vm, f"worker {run_id} baseline"),
-                          "clone_strategy": strategy, "allocation": allocation, "source": source,
-                          "status": "provisioning", "created_at": _stamp(created), "deadline": expires}
+                self.tart.clone(manifest["image"], vm)
+                self.tart.allocate(vm, allocation["cpus"], allocation["memory_mib"])
+                record = {"schema": contracts.WORKER_SCHEMA, "run_id": run_id, "worker": vm,
+                          "template": manifest["name"], "candidate": manifest["candidate"],
+                          "image": manifest["image"], "image_id": manifest["image_id"], "allocation": allocation,
+                          "source": source, "status": "provisioning", "created_at": _stamp(created),
+                          "deadline": expires}
                 self._save(record)
-                # From here the run deadline holds even if this process dies.
-                self.supervise(run_id)
+                # From here the run deadline holds even if this process dies;
+                # for macOS the supervisor takes over the lease with it.
+                if lease:
+                    self.event(run_id, "leased", worker=vm)
+                    self.supervise(run_id, lease=lease)
+                else:
+                    self.supervise(run_id)
                 self._transfer(self._guest(record, boot=True), record)
                 record["status"] = "ready"
                 self._save(record)
@@ -557,12 +556,12 @@ class Workers(template.Lab):
                     self._save(record)
                 status = "timeout" if isinstance(err, template.DeadlineExceeded) else "environment_failure"
                 return contracts.result(op, status, f"worker {run_id} was not created", [
-                    contracts.finding("worker_create_failed", str(err)),
+                    contracts.finding(getattr(err, "code", "worker_create_failed"), _reason(err)),
                     *(contracts.finding("cleanup_incomplete", n) for n in notes)], {"run_id": run_id})
         return contracts.result(op, "success", f"worker {run_id} is ready", data={
             "run_id": run_id, "worker": vm, "deadline": expires, "source": source, "allocation": allocation})
 
-    def _admit_linux(self, op, run_id, manifest, baseline_vm, allocation, revision, patch):
+    def _admit_linux(self, op, run_id, manifest, revision, patch):
         """Wait in line until a Linux worker may be active, then claim it.
         Admission and the claim are one step under controller.lock, so no
         other controller process can admit a worker between this one's check
@@ -580,8 +579,7 @@ class Workers(template.Lab):
                     with locked(self.state / "controller.lock"):
                         refused = self._admit(op, "linux")
                         if refused is None:
-                            return self._claim_linux(op, run_id, manifest, baseline_vm, allocation, revision,
-                                                     patch)
+                            return self._claim(op, run_id, manifest, revision, patch)
                     if "worker_limit" not in {f["code"] for f in refused["findings"]}:
                         return refused
                     why, notes = refused["findings"][0]["message"], refused["findings"][1:]
@@ -597,133 +595,88 @@ class Workers(template.Lab):
         finally:
             self.linux_line.leave(ticket)
 
-    def _claim_linux(self, op, run_id, manifest, baseline_vm, allocation, revision, patch):
+    def _claim(self, op, run_id, manifest, revision, patch):
         """Under controller.lock, once admitted: the claimed worker, or why the
         baseline cannot be cloned within the allocation."""
-        # A clone can grow to the baseline's disk size, so that must fit the allocation.
-        disk_mib = self.prl.info(baseline_vm)["disk_mib"]
-        if disk_mib is None or disk_mib > allocation["storage_gib"] * 1024:
+        name, allotted = manifest["name"], self.config["worker"]["storage_gib"]
+        # A Linux clone can grow to the baseline's disk size, so that must fit
+        # the allocation. The macOS image's disk is its publisher's.
+        disk_mib = self.tart.info(manifest["image"])["disk_mib"] if name == "linux" else 0
+        if disk_mib > allotted * 1024:
             return contracts.result(op, "environment_failure", "baseline disk exceeds the allocation", [
                 contracts.finding("storage_exhausted", f"the baseline disk is {disk_mib} MiB; a worker is "
-                                  f"allotted {allocation['storage_gib']} GiB")])
+                                  f"allotted {allotted} GiB")])
         source = self._source(revision, patch)
         vm = contracts.worker_name(run_id)
         rdir, created, expires = self._open_run(run_id, patch)
-        self.reg.claim(vm, "worker", "linux", run_id, expires, parent=manifest["vm_id"])
+        self.reg.claim(vm, "worker", name, run_id, expires, parent=manifest["image"])
         return contracts.result(op, "success", f"worker {run_id} is claimed", data={
             "worker": vm, "rdir": rdir, "source": source, "deadline": expires, "created": created})
 
-    # The macOS slot: one guest, leased (lease.py, §macOS workers)
+    # The macOS slot: one guest at a time, leased (lease.py, §macOS workers)
+
+    def _drop_clone(self, vm, entry):
+        """Remove a probe's or validation's clone whose controller was killed."""
+        rdir = run_dir(self.state, entry["run_id"])
+        rdir.mkdir(parents=True, exist_ok=True)
+        return self._dispose(vm, rdir / "lost-console.png")
 
     def _slot_blocked(self):
         """Why a free slot lock still cannot be granted, or None. A holder
         halted with its evidence (retained, stopped, expired) keeps the slot
-        until it is destroyed; one whose lease process died has lost it."""
-        for vm, entry in self.reg.entries().items():
-            if entry["role"] != "slot" or not entry.get("holder"):
-                continue
-            holder = entry["holder"]
-            record = _load(run_dir(self.state, holder) / "worker.json")
-            if record is None or record["status"] in ("destroyed", "failed"):
-                self.reg.hold(vm, None, None)
-            elif record["status"] in contracts.FROZEN_STATES:
-                return f"run {holder} is {record['status']} with uncollected evidence; destroy it to free the slot"
-            else:
-                # Its supervisor held the lease; the lock being free means it is gone.
-                self._lose_lease(record, "its supervisor ended while it held the macOS slot")
-                self.reg.hold(vm, None, None)
+        until it is destroyed. One whose lease process died has lost it: its
+        guest, which nothing watches any more, is removed, and so is the clone
+        of a probe or validation killed inside the slot."""
+        with locked(self.state / "controller.lock"):
+            for vm, entry in self.reg.entries().items():
+                if entry["role"] == "validation" and entry["template"] == "macos":
+                    notes = self._drop_clone(vm, entry)
+                    if notes:
+                        return f"the abandoned clone {vm} could not be removed: {'; '.join(notes)}"
+                if entry["role"] != "worker" or entry["template"] != "macos":
+                    continue
+                holder = entry["run_id"]
+                rdir = run_dir(self.state, holder)
+                with locked(self._lock(holder), wait=False) as got:
+                    if not got:
+                        return f"run {holder}'s guest is in use"
+                    record = _load(rdir / "worker.json")
+                    if record and record["status"] in contracts.FROZEN_STATES:
+                        return (f"run {holder} is {record['status']} with uncollected evidence; "
+                                "destroy it to free the slot")
+                    if record and record["status"] in ("ready", "provisioning"):
+                        # Its supervisor held the lease; the lock being free means it is gone.
+                        self._lose_lease(record, "its supervisor ended while it held the macOS slot")
+                    notes = self._dispose(vm, rdir / "lost-console.png")
+                    if notes:
+                        return f"run {holder}'s guest could not be removed: {'; '.join(notes)}"
         return None
 
-    def _slot_vm(self, manifest, baseline_vm, allocation):
-        """The slot guest for the current baseline: kept while the baseline
-        stays, replaced when another is promoted. Its reset snapshot is taken
-        before it first starts."""
-        known = _load(self.slot.record_path)
-        if known and known["candidate"] == manifest["candidate"] and self.reg.owns(known["vm"]):
-            return known
-        if known and self.reg.owns(known["vm"]):
-            if self._running(known["vm"]):
-                self.prl.stop(known["vm"], kill=True)
-            self.prl.delete(known["vm"])
-            self.reg.release(known["vm"])
-        vm = f"{contracts.SLOT_PREFIX}{contracts.new_run_id()}"
-        self.reg.claim(vm, "slot", "macos", vm[len(contracts.SLOT_PREFIX):], None, parent=manifest["vm_id"])
-        try:
-            self._clone(baseline_vm, vm, manifest["snapshot_id"], "full")
-            info = self.prl.info(vm)
-            self.reg.bind(vm, info["vm_id"])
-            present = sorted(set(info["devices"]) & set(template.HOST_DEVICES))
-            if present:
-                raise RuntimeError(f"the slot guest has host devices: {', '.join(present)}")
-            self.prl.allocate(vm, allocation["cpus"], allocation["memory_mib"])
-            known = {"vm": vm, "vm_id": info["vm_id"], "candidate": manifest["candidate"],
-                     "reset_snapshot_id": self.prl.snapshot(vm, "slot baseline")}
-        except Exception as err:  # a half-made slot guest is removed, or stays registered and reported
-            notes = self._dispose(vm, self.slot.dir / "failure-console.png")
-            raise RuntimeError(f"{_reason(err)}{'; ' + '; '.join(notes) if notes else ''}") from err
-        template._write_json(self.slot.record_path, known)
-        return known
-
-    def _lease(self, manifest, baseline_vm, revision, patch):
-        op = "worker create"
-        source = self._source(revision, patch)
-        run_id = contracts.new_run_id()
-
+    def hold_slot(self, run_id):
+        """Wait in line for the macOS slot; its held lease, to close when done."""
         def report(ahead, why):
             print(f"busybee-lab: {run_id} queued for the macOS slot ({ahead} ahead"
                   f"{': ' + why if why else ''})", file=sys.stderr, flush=True)
         try:
-            held = self.slot.acquire(run_id, self.slot_wait_s, report, self._slot_blocked)
+            return self.slot.acquire(run_id, self.slot_wait_s, report, self._slot_blocked)
         except lease.Waited as err:
+            raise Refused("lease_wait_timeout", str(err)) from err
+
+    def _lease(self, op, run_id, manifest, revision, patch):
+        self._source(revision, patch)  # refuse a bad revision before waiting in line for it
+        try:
+            held = self.hold_slot(run_id)
+        except Refused as err:
             return contracts.result(op, "environment_failure", "the macOS slot is busy",
-                                    [contracts.finding("lease_wait_timeout", str(err))])
+                                    [contracts.finding(err.code, str(err))])
         try:
             with locked(self.state / "controller.lock"):
-                refused = self._admit(op, "macos")
-                if refused:
-                    return refused
-                allocation = dict(self.config["worker"])
-                _, created, expires = self._open_run(run_id, patch)
-                try:
-                    slot = self._slot_vm(manifest, baseline_vm, allocation)
-                except Exception as err:  # the slot could not be prepared; nothing was leased
-                    return contracts.result(op, "environment_failure", "the macOS slot could not be prepared", [
-                        contracts.finding(getattr(err, "code", "slot_unavailable"), _reason(err))])
-                self.reg.hold(slot["vm"], run_id, expires)
-            record = None
-            with locked(self._lock(run_id)):
-                try:
-                    record = {"schema": contracts.WORKER_SCHEMA, "run_id": run_id, "worker": slot["vm"],
-                              "vm_id": slot["vm_id"], "template": "macos", "candidate": manifest["candidate"],
-                              "baseline_vm_id": manifest["vm_id"], "snapshot_id": manifest["snapshot_id"],
-                              "reset_snapshot_id": slot["reset_snapshot_id"], "clone_strategy": "full",
-                              "allocation": allocation, "source": source, "status": "provisioning",
-                              "created_at": _stamp(created), "deadline": expires}
-                    self._save(record)
-                    self.event(run_id, "leased", worker=slot["vm"])
-                    # The supervisor takes over the lease, and with it the run deadline.
-                    self.supervise(run_id, lease=held)
-                    # Whatever the last holder did, the guest starts from the slot's snapshot.
-                    if self._running(slot["vm"]):
-                        self.prl.stop(slot["vm"], kill=True)
-                    self.prl.snapshot_switch(slot["vm"], slot["reset_snapshot_id"])
-                    self.event(run_id, "reset", snapshot=slot["reset_snapshot_id"])
-                    self._transfer(self._guest(record, boot=True), record)
-                    record["status"] = "ready"
-                    self._save(record)
-                except Exception as err:  # the lease ends; the slot guest stays for the next holder
-                    if record:
-                        record["status"] = "failed"
-                        self._save(record)
-                    self.reg.hold(slot["vm"], None, None)
-                    status = "timeout" if isinstance(err, template.DeadlineExceeded) else "environment_failure"
-                    return contracts.result(op, status, f"worker {run_id} was not created", [
-                        contracts.finding(getattr(err, "code", "worker_create_failed"), _reason(err))],
-                        {"run_id": run_id})
+                claimed = self._admit(op, "macos") or self._claim(op, run_id, manifest, revision, patch)
+            if claimed["status"] != "success":
+                return claimed
+            return self._start_worker(op, run_id, manifest, claimed, lease=held)
         finally:
             held.close()  # the supervisor holds its own copy
-        return contracts.result(op, "success", f"worker {run_id} is ready on the macOS slot", data={
-            "run_id": run_id, "worker": slot["vm"], "deadline": expires, "source": source, "allocation": allocation})
 
     def _lose_lease(self, record, reason):
         record["status"] = "failed"
@@ -747,21 +700,20 @@ class Workers(template.Lab):
             self._lose_lease(record, "its supervisor ended and the macOS slot passed on")
         return None
 
-    def _release(self, record):
-        """End a macOS lease: the guest is stopped and kept for the next holder,
-        whose grant restores it."""
-        notes = []
-        try:
-            if self._running(record["worker"]):
-                self.prl.stop(record["worker"], kill=True)
-        except parallels.ParallelsError as err:
-            notes.append(f"stopping the slot guest failed: {err}")
-        record["status"] = "destroyed"
-        self._save(record)
-        if self.reg.get(record["worker"]) and self.reg.get(record["worker"]).get("holder") == record["run_id"]:
-            self.reg.hold(record["worker"], None, None)
-        self.event(record["run_id"], "released", notes=notes)
-        return notes
+    def _retake(self, run_id):
+        """The slot's lock for a halted macOS worker about to work again, whose
+        supervisor has ended; None while that supervisor still holds it. Until
+        now its evidence kept the slot, so only a waiter looking at the lock can
+        hold it, and only for a moment."""
+        until = self.clock() + RETAKE_S
+        while not held(run_dir(self.state, run_id) / "supervisor.lock"):
+            lock = self.slot.try_hold()
+            if lock is not None:
+                return lock
+            if self.clock() >= until:
+                raise Refused("lease_lost", f"the macOS slot passed on from run {run_id}; destroy it")
+            self.sleep(lease.POLL_S)
+        return None
 
     def _admit(self, op, name):
         """Under controller.lock: the refusal when the configured number of
@@ -769,25 +721,20 @@ class Workers(template.Lab):
         has its own lease) or the host lacks the allocation's storage, else
         None. Every owned Linux worker counts until it is destroyed, whatever
         its state."""
-        workers = None
+        workers, notes = self._reconcile()
         if name == "linux":
             cap = contracts.linux_workers(self.config)
-            workers, notes = self._reconcile()
-            active = [f"{w['run_id']} ({w['status']})" for w in workers if w["role"] == "worker"]
+            active = [f"{w['run_id']} ({w['status']})" for w in workers if w["template"] == "linux"]
             if len(active) >= cap:
                 return contracts.result(op, "environment_failure", "worker limit reached", [
                     contracts.finding("worker_limit", f"{cap} Linux worker(s) may be active at once: "
                                       f"{', '.join(active)}"), *notes])
         allotted, free = self.config["worker"]["storage_gib"], self.free_gib(self.state)
-        if workers is not None:
-            # Each active Linux worker's linked clone can grow to its full
-            # storage_gib before it is destroyed; reserve that before checking
-            # whether one more fits.  Using the full allocation rather than
-            # what the clone has grown to so far is simpler and errs safe.
-            reserved = sum(
-                w["allocation"]["storage_gib"] if w["allocation"] else allotted
-                for w in workers if w["role"] == "worker")
-            free -= reserved
+        # Each active worker's clone can grow to its full storage_gib before it
+        # is destroyed; reserve that before checking whether one more fits.
+        # Using the full allocation rather than what the clone has grown to so
+        # far is simpler and errs safe.
+        free -= sum(w["allocation"]["storage_gib"] if w["allocation"] else allotted for w in workers)
         if free < allotted:
             return contracts.result(op, "environment_failure", "not enough storage", [
                 contracts.finding("storage_exhausted", f"a worker is allotted {allotted} GiB; {free} GiB is free")])
@@ -926,9 +873,9 @@ class Workers(template.Lab):
             return
         g = None
         try:
-            if self.prl.info(record["worker"])["state"] == "running":
+            if self.tart.info(record["worker"])["state"] == "running":
                 g = self._guest(record)
-        except (guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded) as err:
+        except (guest.GuestError, tart.TartError, template.DeadlineExceeded) as err:
             self.event(run_id, "cancel_without_guest", reason=_reason(err))
         for name in pending:
             if g:
@@ -973,7 +920,7 @@ class Workers(template.Lab):
         tdir = template.manifest_path(self.state, record["template"]).parent
         known = [_load(tdir / "manifest.json") or {}] + (_load(tdir / "retained.json") or [])
         found = next((m for m in known if m.get("candidate") == record["candidate"]), None)
-        keys = ("name", "candidate", "arch", "provisioning_revision", "lock_hashes", "tools", "parallels_version",
+        keys = ("name", "candidate", "arch", "provisioning_revision", "lock_hashes", "tools", "tart_version",
                 "validated_at")
         return {k: found[k] for k in keys} if found else None
 
@@ -1166,6 +1113,11 @@ class Workers(template.Lab):
         if self._run_window(record) <= 0:
             raise Refused("run_deadline_passed", f"worker {run_id}'s run ended at {record['deadline']}; destroy it")
         with locked(self._lock(run_id)):
+            try:  # before anything touches the worker, which stays as it is
+                self.unmodified(record)
+            except template.BaselineModified as err:
+                return contracts.result(op, "environment_failure", "reset refused", [
+                    contracts.finding(err.code, str(err))])
             self._window("cleanup")
             self._cancel(record, "reset")
             manifest = None
@@ -1173,30 +1125,41 @@ class Workers(template.Lab):
                 manifest, _, missing = self.collect_run(record)
                 if missing:
                     return self.retain(op, record, missing)
-            if self.prl.info(vm)["state"] != "stopped":
-                self.prl.stop(vm, kill=True)
+            if self._running(vm):
+                self.tart.stop(vm)
             # The restore removes every terminal from the guest; what the
             # collection above fetched of each is now its final record.
             for meta_path in sorted(run_dir(self.state, run_id).glob("terminal/*/handle.json")):
                 meta = json.loads(meta_path.read_text())
                 if not meta.get("final_at"):
                     template._write_json(meta_path, {**meta, "final_at": _stamp(_now())})
-            self.prl.snapshot_switch(vm, record["reset_snapshot_id"])
+            slot = self._retake(run_id) if record["template"] == "macos" and \
+                record["status"] in contracts.FROZEN_STATES else None
+            # Saved first: a reset that dies on the way leaves a worker without its source.
             record["status"] = "provisioning"
             self._save(record)
-            self.event(run_id, "reset", snapshot=record["reset_snapshot_id"])
-            self.supervise(run_id)  # halts the worker if this process dies before the source is back
-            self._window()
+            allocation = record["allocation"]
             try:
+                self.tart.restore(vm, record["image"], allocation["cpus"], allocation["memory_mib"])
+                self.event(run_id, "reset", image=record["image"])
+                # Halts the worker if this process dies before the source is back.
+                if slot:
+                    self.supervise(run_id, lease=slot)
+                else:
+                    self.supervise(run_id)
+                self._window()
                 self._transfer(self._guest(record, boot=True), record)
-            except Exception as err:  # the restored worker has no source; say so, keep it destroyable
-                return contracts.result(op, "environment_failure", f"worker {run_id} was restored without its source",
-                                        [contracts.finding("reset_incomplete", _reason(err))],
+            except Exception as err:  # without its source, or without a VM; say so, keep it destroyable
+                return contracts.result(op, "environment_failure", f"the reset of worker {run_id} did not finish; "
+                                        "destroy it", [contracts.finding("reset_incomplete", _reason(err))],
                                         {"run_id": run_id, "collected": manifest})
+            finally:
+                if slot:
+                    slot.close()  # the supervisor holds it now
             record["status"] = "ready"
             self._save(record)
         return contracts.result(op, "success", f"worker {run_id} restored to its recorded baseline", data={
-            "run_id": run_id, "restored_snapshot_id": record["reset_snapshot_id"], "collected": manifest})
+            "run_id": run_id, "restored_image": record["image"], "collected": manifest})
 
     def destroy(self, run_id):
         op = "worker destroy"
@@ -1207,6 +1170,8 @@ class Workers(template.Lab):
         rdir = run_dir(self.state, run_id)
         rdir.mkdir(parents=True, exist_ok=True)
         with locked(self._lock(run_id)):
+            if not self.claimed(run_id):  # removed while this waited for the lock
+                return self._destroyed_before(run_id)
             self._window("cleanup")
             manifest, findings = None, []
             if self._gone(vm):
@@ -1221,11 +1186,6 @@ class Workers(template.Lab):
                     manifest, _, missing = self.collect_run(record)
                     if missing:
                         return self.retain(op, record, missing)
-                if record is not None and record["template"] == "macos":
-                    notes = self._release(record)
-                    return contracts.result(op, "success", f"worker {run_id} released the macOS slot", [
-                        contracts.finding("cleanup_incomplete", n, "warning") for n in notes],
-                        data={"run_id": run_id, "collected": manifest})
                 notes = self._dispose(vm, rdir / "final-console.png")
                 if notes:
                     return contracts.result(op, "environment_failure", f"worker {run_id} was not removed",
@@ -1240,9 +1200,7 @@ class Workers(template.Lab):
     def _destroyed_before(self, run_id):
         """A repeated destroy: the claim is gone, and so is the VM it named."""
         record = _load(run_dir(self.state, run_id) / "worker.json") if contracts.valid_run_id(run_id) else None
-        # A macOS run's lease is gone (released, or lost with its supervisor); the slot guest stays.
-        leased = record is not None and record["template"] == "macos"
-        if record is None or (record["vm_id"] in self._host_vms() and not leased):
+        if record is None or not self._gone(record["worker"]):
             self._owned(run_id, need_record=False)  # raises the refusal
         if record["status"] != "destroyed":
             record["status"] = "destroyed"
@@ -1253,12 +1211,12 @@ class Workers(template.Lab):
     def inspect(self, run_id):
         vm, record = self._owned(run_id)
         self._window()
-        info = self.prl.info(vm)
-        data = {"run_id": run_id, "status": record["status"], "vm_state": info["state"],
+        state = self.tart.info(vm)["state"]
+        data = {"run_id": run_id, "status": record["status"], "vm_state": state,
                 "deadline": record["deadline"], "allocation": record["allocation"], "source": record["source"]}
-        if info["state"] == "running":
+        if state == "running":
             data.update(self._observe(self._guest(record), record))
-        return contracts.result("inspect", "success", f"worker {run_id} is {info['state']}", data=data)
+        return contracts.result("inspect", "success", f"worker {run_id} is {state}", data=data)
 
     def signal(self, run_id, name, pid):
         if name not in SIGNALS:
@@ -1276,17 +1234,17 @@ class Workers(template.Lab):
     def console_capture(self, run_id):
         vm, record = self._owned(run_id)
         self._window()
-        state = self.prl.info(vm)["state"]
+        state = self.tart.info(vm)["state"]
         if state != "running":
             return contracts.result("console capture", "environment_failure", "no display to capture", [
-                contracts.finding("console_unavailable", f"worker {run_id} is {state}; Parallels captures only "
-                                  "a running display")])
+                contracts.finding("console_unavailable", f"worker {run_id} is {state}; only "
+                                  "a running display can be captured")])
         path = console_path(self.state, run_id)
-        self.prl.capture(vm, path)
+        self.tart.capture(vm, path)
         data = path.read_bytes() if path.is_file() else b""
         if not data.startswith(b"\x89PNG"):
             return contracts.result("console capture", "environment_failure", "capture produced no PNG",
-                                    [contracts.finding("console_unavailable", "Parallels wrote no image")])
+                                    [contracts.finding("console_unavailable", "the display server gave no image")])
         return contracts.result("console capture", "success", f"{len(data)} bytes",
                                 data={"run_id": run_id, "path": self._rel(path)})
 

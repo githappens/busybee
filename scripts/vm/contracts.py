@@ -2,30 +2,24 @@
 
 Local configuration (TOML), template manifests, worker ownership records and
 operation results. See docs/design/agent-lab.md §Controller interface. Pure:
-nothing here touches Parallels or the host beyond resolving paths.
+nothing here touches a VM or the host beyond resolving paths.
 """
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import secrets
 
-CONFIG_SCHEMA = 1
-TEMPLATE_SCHEMA = "busybee.vm.template/v2"
-WORKER_SCHEMA = "busybee.vm.worker/v2"
+CONFIG_SCHEMA = 2
+TEMPLATE_SCHEMA = "busybee.vm.template/v3"
+WORKER_SCHEMA = "busybee.vm.worker/v3"
 RESULT_SCHEMA = "busybee.vm.result/v1"
-EVIDENCE_SCHEMA = "busybee.vm.evidence/v3"
+EVIDENCE_SCHEMA = "busybee.vm.evidence/v4"
 
 # What a controller operation can end as. Only `success` is a pass.
 RESULT_STATES = ("success", "product_failure", "environment_failure", "timeout", "cancelled",
                  "incomplete_collection", "unsupported")
 
-CLONE_STRATEGIES = ("linked", "full")
 GUEST_OS = ("linux", "macos")
-# Parallels accepts a linked macOS clone, but its macOS engine attaches only
-# the clone's empty overlay disk and the guest never boots.
-UNSUPPORTED_CLONE_MODES = {"macos": ("linked",)}
-# The leased macOS guest's VM name prefix; it is one VM for many runs.
-SLOT_PREFIX = "busybee-lab-macos-"
 STATE_ROOT = Path("build/vm")
 
 # Inclusive bounds. Deadlines are seconds; every one is finite and nested:
@@ -49,7 +43,7 @@ WORKER_STATES = ("provisioning", "ready", "stopped", "retained", "expired", "fai
 # changed since, so a retry completes that collection instead of starting over.
 FROZEN_STATES = ("stopped", "retained", "expired")
 
-UUID = re.compile(r"^\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$")
+IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 RUN_ID = re.compile(r"^r-\d{8}T\d{6}Z-[0-9a-f]{6}$")
 TIMESTAMP = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -88,7 +82,7 @@ def state_dir(config, repo):
 def config_errors(config, repo):
     """Every problem with a parsed local config, as (code, message) pairs."""
     errors = []
-    known = {"schema", "state_dir", "clone_strategy", "parallels", "deadlines", "budget", "worker", "concurrency",
+    known = {"schema", "state_dir", "tart", "deadlines", "budget", "worker", "concurrency",
              "templates"}
     for key in sorted(set(config) - known):
         errors.append(("config_invalid", f"unknown key {key!r}"))
@@ -106,15 +100,10 @@ def config_errors(config, repo):
             errors.append(("config_invalid", f"state_dir must stay inside {STATE_ROOT}/"))
             state = None
 
-    strategy = config.get("clone_strategy")
-    if strategy not in CLONE_STRATEGIES:
-        errors.append(("clone_mode_unsupported",
-                       f"clone_strategy {strategy!r} is not one of {', '.join(CLONE_STRATEGIES)}"))
-
-    tools = config.get("parallels", {})
-    if not isinstance(tools, dict) or set(tools) - {"prlctl", "prlsrvctl"} or \
-            not all(isinstance(v, str) and Path(v).is_absolute() for v in tools.values()):
-        errors.append(("config_invalid", "[parallels] may only set absolute prlctl/prlsrvctl paths"))
+    tool = config.get("tart", {})
+    if not isinstance(tool, dict) or set(tool) - {"path"} or \
+            not all(isinstance(v, str) and Path(v).is_absolute() for v in tool.values()):
+        errors.append(("config_invalid", "[tart] may only set the absolute path of the tart executable"))
 
     _bounded("deadlines", config.get("deadlines"), DEADLINE_BOUNDS, errors)
     deadlines = config.get("deadlines")
@@ -138,38 +127,31 @@ def config_errors(config, repo):
         errors.append(("config_invalid", "[templates] must be a table"))
         templates = {}
     for name, entry in templates.items():
-        # macOS baselines are prepared from an operator's VM (`source`), which
-        # the lab account `user` reaches with `bootstrap_key` until the
-        # candidate has its own keys.
-        allowed = {"manifest", "clone_strategy"} | ({"source", "user", "bootstrap_key"} if name == "macos" else set())
-        if name not in GUEST_OS or not isinstance(entry, dict) or "manifest" not in entry or set(entry) - allowed \
-                or not all(isinstance(v, str) for v in entry.values()):
-            errors.append(("config_invalid", f"[templates.{name}] takes a manifest path and optionally "
-                                             f"{', '.join(sorted(allowed - {'manifest'}))} as strings, and the name "
-                                             f"must be one of {', '.join(GUEST_OS)}"))
-            continue
-        for key in ("manifest", "bootstrap_key"):
-            if key in entry and state and (Path(entry[key]).is_absolute()
-                                           or not (state / entry[key]).resolve().is_relative_to(state)):
-                errors.append(("config_invalid", f"[templates.{name}] {key} must stay inside state_dir"))
-        if strategy in CLONE_STRATEGIES and clone_strategy(config, name) in UNSUPPORTED_CLONE_MODES.get(name, ()):
-            errors.append(("clone_mode_unsupported", f"{name} guests do not boot from {clone_strategy(config, name)} "
-                                                     f"clones; set [templates.{name}] clone_strategy = \"full\""))
-        elif entry.get("clone_strategy", strategy) not in CLONE_STRATEGIES:
-            errors.append(("clone_mode_unsupported", f"[templates.{name}] clone_strategy is not one of "
-                                                     f"{', '.join(CLONE_STRATEGIES)}"))
+        if name not in GUEST_OS or not isinstance(entry, dict) or set(entry) != {"manifest"} \
+                or not isinstance(entry["manifest"], str):
+            errors.append(("config_invalid", f"[templates.{name}] takes only a manifest path, and the name must be "
+                                             f"one of {', '.join(GUEST_OS)}"))
+        elif state and (Path(entry["manifest"]).is_absolute()
+                        or not (state / entry["manifest"]).resolve().is_relative_to(state)):
+            errors.append(("config_invalid", f"[templates.{name}] manifest must stay inside state_dir"))
     return errors
 
 
-def clone_strategy(config, name):
-    """How `name` workers are cloned: the template's own setting, else the global one."""
-    return config.get("templates", {}).get(name, {}).get("clone_strategy", config.get("clone_strategy"))
+def _image_errors(record):
+    """Problems with the baseline a manifest or worker record names: its VM,
+    and the fingerprint that VM had when it was built."""
+    errors = []
+    if not isinstance(record["image"], str) or not record["image"]:
+        errors.append("image must name the baseline VM")
+    if not isinstance(record["image_id"], str) or not IMAGE_ID.match(record["image_id"]):
+        errors.append("image_id must be a sha256 fingerprint")
+    return errors
 
 
 def manifest_errors(manifest):
     """Problems with a template manifest recorded by template validation."""
-    fields = {"schema", "name", "candidate", "os", "arch", "vm_id", "snapshot_id", "provisioning_revision",
-              "lock_hashes", "tools", "parallels_version", "clone_modes", "validated_at"}
+    fields = {"schema", "name", "candidate", "os", "arch", "image", "image_id", "provisioning_revision",
+              "lock_hashes", "tools", "tart_version", "validated_at"}
     if not isinstance(manifest, dict):
         return ["manifest must be an object"]
     errors = [f"unknown field {k!r}" for k in sorted(set(manifest) - fields)]
@@ -180,17 +162,9 @@ def manifest_errors(manifest):
         errors.append(f"schema must be {TEMPLATE_SCHEMA}")
     if manifest["os"] not in GUEST_OS:
         errors.append(f"os must be one of {', '.join(GUEST_OS)}")
-    for key in ("vm_id", "snapshot_id"):
-        if not isinstance(manifest[key], str) or not UUID.match(manifest[key]):
-            errors.append(f"{key} must be a Parallels UUID")
+    errors += _image_errors(manifest)
     if not valid_run_id(manifest["candidate"]):
         errors.append("candidate must be the run id of the build that produced it")
-    modes = manifest["clone_modes"]
-    if not isinstance(modes, list) or not modes or not set(modes) <= set(CLONE_STRATEGIES):
-        errors.append(f"clone_modes must be a non-empty subset of {', '.join(CLONE_STRATEGIES)}")
-    elif set(modes) & set(UNSUPPORTED_CLONE_MODES.get(manifest["os"], ())):
-        errors.append(f"clone_modes must not list {', '.join(UNSUPPORTED_CLONE_MODES[manifest['os']])} "
-                      f"for a {manifest['os']} baseline")
     for key in ("lock_hashes", "tools"):
         if not isinstance(manifest[key], dict):
             errors.append(f"{key} must be an object")
@@ -207,15 +181,15 @@ def valid_run_id(value):
 
 
 def worker_name(run_id):
-    """The Parallels VM name of a run's worker. Ownership is the registry
+    """The VM name of a run's worker. Ownership is the registry
     record, not this name; the prefix only makes owned clones recognisable."""
     return f"busybee-lab-{run_id}"
 
 
 def worker_errors(record):
     """Problems with a worker ownership record, written before guest work starts."""
-    fields = {"schema", "run_id", "worker", "vm_id", "template", "candidate", "baseline_vm_id", "snapshot_id",
-              "reset_snapshot_id", "clone_strategy", "allocation", "source", "status", "created_at", "deadline"}
+    fields = {"schema", "run_id", "worker", "template", "candidate", "image", "image_id", "allocation", "source",
+              "status", "created_at", "deadline"}
     errors = [f"unknown field {k!r}" for k in sorted(set(record) - fields)]
     errors += [f"missing field {k!r}" for k in sorted(fields - set(record))]
     if errors:
@@ -224,14 +198,9 @@ def worker_errors(record):
         errors.append(f"schema must be {WORKER_SCHEMA}")
     if not valid_run_id(record["run_id"]):
         errors.append("run_id is malformed")
-    elif record["template"] == "macos":
-        if not str(record["worker"]).startswith(SLOT_PREFIX):
-            errors.append("a macOS worker must be the leased slot guest")
     elif record["worker"] != worker_name(record["run_id"]):
         errors.append("worker name does not belong to this run")
-    for key in ("vm_id", "baseline_vm_id", "snapshot_id", "reset_snapshot_id"):
-        if not isinstance(record[key], str) or not UUID.match(record[key]):
-            errors.append(f"{key} must be a Parallels UUID")
+    errors += _image_errors(record)
     if not valid_run_id(record["candidate"]):
         errors.append("candidate must be the run id of the baseline's build")
     if record["status"] not in WORKER_STATES:
@@ -240,8 +209,8 @@ def worker_errors(record):
         errors.append("source must record the full revision transferred")
     if not isinstance(record["allocation"], dict) or set(record["allocation"]) != set(WORKER_BOUNDS):
         errors.append(f"allocation must name {', '.join(WORKER_BOUNDS)}")
-    if record["template"] not in GUEST_OS or record["clone_strategy"] not in CLONE_STRATEGIES:
-        errors.append("template or clone_strategy is not a supported value")
+    if record["template"] not in GUEST_OS:
+        errors.append(f"template must be one of {', '.join(GUEST_OS)}")
     try:
         created = datetime.strptime(record["created_at"], TIMESTAMP)
         deadline = datetime.strptime(record["deadline"], TIMESTAMP)

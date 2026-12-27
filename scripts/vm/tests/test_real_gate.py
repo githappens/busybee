@@ -6,7 +6,7 @@ so the replay judges origin/main as both the base and an unfixed candidate:
 the red run must show the failure on Linux and macOS, and the gate must
 refuse the candidate because the regression still fails, keeping every
 matrix and run behind its verdict. Every worker it uses is destroyed and the
-macOS slot released. CI has no Parallels and skips.
+macOS slot released. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -34,11 +34,10 @@ def vmctl(*args):
 def active():
     """Runs holding a worker or the macOS slot."""
     vms = json.loads((STATE / "registry.json").read_text())["vms"].values()
-    return {e["run_id"] if e["role"] == "worker" else e["holder"] for e in vms
-            if e["role"] == "worker" or e["role"] == "slot" and e.get("holder")}
+    return {e["run_id"] for e in vms if e["role"] == "worker"}
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealGateTests(unittest.TestCase):
     def test_pilot_replays_red_base_and_unfixed_candidate(self):
         self.assertEqual(active(), set(), "a worker or the macOS slot is held; release it first")

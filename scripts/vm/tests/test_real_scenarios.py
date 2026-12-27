@@ -1,10 +1,10 @@
-"""Scenario acceptance against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Scenario acceptance against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml and its promoted Linux baseline. Every
 worker checks out the umask-startup scenario's recorded affected revision, so
 the red #69 run stays red after the fix lands on main. The scenarios come from
 this checkout. Every worker a test creates is destroyed through the controller.
-CI has no Parallels and skips.
+CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -20,6 +20,8 @@ REPO = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("BUSYBEE_VM_LAB_ROOT") or REPO).resolve()
 VMCTL = REPO / "scripts" / "vm" / "vmctl.py"
 STATE = ROOT / "build" / "vm"
+sys.path.insert(0, str(REPO / "scripts" / "vm"))
+from lab_host import host_vms  # noqa: E402
 REAL = os.environ.get("BUSYBEE_VM_LAB") == "1"
 BUILD_S = "1800"
 AFFECTED = tomllib.loads((REPO / "tests" / "scenarios" / "umask-startup.toml").read_text())["affected_revision"]
@@ -44,20 +46,15 @@ def workers():
     return {e["run_id"] for e in registry().values() if e["role"] == "worker"}
 
 
-def host_vms():
-    listed = subprocess.run(["prlctl", "list", "--all", "--json"], capture_output=True, text=True, check=True)
-    return {"{" + vm["uuid"].strip("{}") + "}": vm["status"] for vm in json.loads(listed.stdout)}
-
-
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealScenarioTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(workers(), set(), "a worker is already registered; destroy it first")
-        before = host_vms()
-        baselines = {e["vm_id"] for e in registry().values() if e["role"] != "worker"}
+        before = host_vms(ROOT)
+        baselines = {vm for vm, e in registry().items() if e["role"] != "worker"}
 
         def untouched():
-            after = host_vms()
+            after = host_vms(ROOT)
             self.assertLessEqual(set(before), set(after))
             self.assertEqual({k: after[k] for k in baselines}, {k: before[k] for k in baselines})
         self.addCleanup(untouched)

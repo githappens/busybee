@@ -1,4 +1,4 @@
-"""The macOS slot: one long-lived guest, leased to one run at a time.
+"""The macOS slot: one guest at a time, leased to the run it works for.
 
 See docs/design/agent-lab.md §macOS workers. Exclusion is an flock on
 `slot.lock` in the slot's state directory. `worker create macos` takes it,
@@ -73,11 +73,6 @@ class Slot(Queue):
     def __init__(self, state, alive=alive, clock=time.monotonic, sleep=time.sleep):
         super().__init__(Path(state) / "slots" / "macos", alive)
         self.clock, self.sleep = clock, sleep
-
-    @property
-    def record_path(self):
-        """The slot guest's record: its VM, the baseline it was cloned from and its reset snapshot."""
-        return self.dir / "slot.json"
 
     def try_hold(self):
         """The slot's lock as an open file, or None while another process holds it."""
