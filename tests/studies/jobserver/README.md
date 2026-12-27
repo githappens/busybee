@@ -100,7 +100,7 @@ a build under `pool` grows by at most one job per finished job. A static build s
 This startup difference counts against `pool`.
 
 Host and guest talk over vsock. Job times in a guest come from its own clock, corrected by the offset measured before
-each trial. A second reading after each uninterrupted trial lets the report show the largest change; it does not adjust
+each trial. The runner stops the guest's network time service and waits for its clock to settle before the first one. A second reading after each uninterrupted trial lets the report show the largest change; it does not adjust
 job times. A token is permission to run one more job. It pins nothing to a core, and nothing stops a guest process that
 ignores the jobserver. The guest's vCPU count is the only hard limit.
 

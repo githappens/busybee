@@ -84,7 +84,17 @@ class Guest:
         if self.versions["cpus"] != args.vcpus:
             raise RuntimeError(f"{name}: unexpected CPU count: {self.versions}")
         self.run(f"cd {AT} || exit 1; nohup {SHELL} ./relay serve vsock:{PORT} > serve.log 2>&1 < /dev/null &")
-        self.offset(wait=60)
+        # A fresh guest corrects its clock for a minute. One offset per trial needs a steady one.
+        self.run("sudo -n systemctl stop systemd-timesyncd")
+        last = self.offset(wait=60)["offset_ns"]
+
+        def steady():
+            nonlocal last
+            time.sleep(5)
+            before, last = last, self.offset()["offset_ns"]
+            return abs(last - before) < 50_000
+
+        wait_for(steady, 180, f"{name}'s clock to settle")
 
     def run(self, command, seconds=60, stdin=None):
         return self.ssh.run(command, min(seconds, self.lab._remaining()), stdin=stdin)[1].strip()
