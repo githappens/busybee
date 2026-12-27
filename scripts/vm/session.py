@@ -55,8 +55,8 @@ import contracts
 import evidence
 import gate
 import guest
-import parallels
 import scenario
+import tart
 import template
 import terminal_ops
 import worker
@@ -400,7 +400,7 @@ class Sessions:
                                                 created["findings"], {"end": ended}))
         try:
             self._load_workspace(session, attempt)
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded,
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded,
                 RuntimeError) as err:
             ended = self._end(session, "adapter_failure", f"the worker did not take the workspace: {err}")
             raise SessionError(contracts.result("session start", "environment_failure", "the attempt has no worker",
@@ -609,7 +609,7 @@ class Sessions:
                   stdin="".join(f"{k}={q(v)}\n" for k, v in credentials.items()).encode())
             g.run(f"cat > {q(gdir)}/bin/lab && chmod 0755 {q(gdir)}/bin/lab", 60, stdin=LAB_CLIENT.read_bytes())
             g.run(f"cat > {q(gdir)}/relay.py", 60, stdin=TURN_RELAY.read_bytes())
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded) as err:
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded) as err:
             self._forget(gdir, attempt)
             return finish("adapter_failure", 1, f"the worker did not take the turn: {err}")
         exports = {"BUSYBEE_SORTIE_WORKER": "1", "BUSYBEE_LAB_SOCKET": f"{gdir}/broker.sock",
@@ -692,7 +692,7 @@ class Sessions:
         """Remove a turn's guest files, credentials included, when it ends early."""
         try:
             self.c.guest(attempt["run_id"]).run(f"rm -rf {shlex.quote(gdir)}", 60, check=False)
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded):
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded):
             pass  # the worker is gone or unreachable, and its /run with it on destroy
 
     def _tee(self, stream, log):
@@ -717,7 +717,7 @@ class Sessions:
         """The runner's exit status as the turn's relay recorded it, or None."""
         try:
             status, out, _ = self.c.guest(run_id).run(f"cat {shlex.quote(gdir)}/status", 30, check=False)
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded):
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded):
             return None
         return int(out.strip()) if status == 0 and out.strip().lstrip("-").isdigit() else None
 
@@ -725,7 +725,7 @@ class Sessions:
         try:
             self.c.guest(run_id).run("true", 30)
             return True
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded):
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded):
             return False
 
     def _after_turn(self, session, attempt, gdir):
@@ -735,7 +735,7 @@ class Sessions:
             g = self.c.guest(attempt["run_id"])
             g.run(f"rm -rf {shlex.quote(gdir)}", 60, check=False)
             outcome = self.sync(session, attempt)
-        except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded,
+        except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded,
                 RuntimeError) as err:
             outcome = {"status": "failed", "message": str(err)}
         if outcome["status"] not in ("synced", "unchanged"):
@@ -748,13 +748,13 @@ class Sessions:
         attempt["reset_requested"] = False
         try:
             result = self.c.reset(attempt["run_id"], session["workspace"], session["branch"])
-        except (worker.Refused, guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded) as err:
+        except (worker.Refused, guest.GuestError, tart.TartError, template.DeadlineExceeded) as err:
             result = {"status": "environment_failure", "summary": f"the reset was not done: {err}"}
         entry = {"at": _now(), "status": result["status"], "summary": result["summary"]}
         if result["status"] == "success":
             try:
                 self._load_workspace(session, attempt)
-            except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded,
+            except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded,
                     RuntimeError) as err:
                 entry.update(status="environment_failure", summary=f"the workspace did not return: {err}")
         attempt["resets"].append(entry)
@@ -791,7 +791,7 @@ class Sessions:
             return done("environment_failure", f"no base to verify against: {err}")
         try:
             result = self.c.gate(issue, head, base, overlay, workspace, session["branch"], session["profile"])
-        except (worker.Refused, guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded, OSError,
+        except (worker.Refused, guest.GuestError, tart.TartError, template.DeadlineExceeded, OSError,
                 ValueError, RuntimeError) as err:  # recorded as verification that could not complete
             result = contracts.result("gate", "environment_failure", "verification did not run", [
                 contracts.finding("gate_failed", f"{type(err).__name__}: {err}")], {"verdict": "incomplete"})
@@ -827,7 +827,7 @@ class Sessions:
         try:
             destroyed = self.c.destroy(attempt["run_id"])
             return {"at": _now(), "status": destroyed["status"], "summary": destroyed["summary"]}
-        except (worker.Refused, guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded) as err:
+        except (worker.Refused, guest.GuestError, tart.TartError, template.DeadlineExceeded) as err:
             return {"at": _now(), "status": "environment_failure", "summary": str(err)}
 
     def _overlay(self, session, base, head, paths):
@@ -942,7 +942,7 @@ class Sessions:
         if record and record["status"] == "ready" and attempt["synced"]:
             try:
                 sync = self.sync(session, attempt)
-            except (guest.GuestError, parallels.ParallelsError, worker.Refused, template.DeadlineExceeded,
+            except (guest.GuestError, tart.TartError, worker.Refused, template.DeadlineExceeded,
                     RuntimeError) as err:
                 sync = {"status": "failed", "message": str(err)}
         derived, why = self._derive(session, attempt, record)
@@ -956,7 +956,7 @@ class Sessions:
                 end["destroy"] = destroyed["status"]
                 end["missing"] = destroyed["data"].get("missing", []) or \
                     [f["message"] for f in destroyed["findings"] if f["severity"] == "error"]
-            except (worker.Refused, guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded) as err:
+            except (worker.Refused, guest.GuestError, tart.TartError, template.DeadlineExceeded) as err:
                 end["destroy"] = "environment_failure"
                 end["missing"] = [str(err)]
             collected = self.c.collected(run_id)

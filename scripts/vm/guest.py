@@ -1,7 +1,7 @@
 """Command access to a guest: SSH with a run-scoped key and a pinned host key.
 
-The guest's address comes from Parallels' DHCP lease for the VM's MAC, so the
-host runs no listener the guest calls back to.
+The guest's address comes from the host's DHCP leases (tart.py), so the host
+runs no listener the guest calls back to.
 """
 from pathlib import Path
 import shlex
@@ -9,35 +9,11 @@ import socket
 import subprocess
 import time
 
-LEASES = Path("/Library/Preferences/Parallels/parallels_dhcp_leases")
 SSH_CONNECT_S = 5
 
 
 class GuestError(RuntimeError):
     pass
-
-
-def lease_ip(text, mac):
-    """The address of the newest lease for `mac` in Parallels' lease file."""
-    want = mac.replace(":", "").lower()
-    best = None
-    for line in text.splitlines():
-        ip, _, value = line.partition("=")
-        fields = value.strip().strip('"').split(",")
-        if len(fields) >= 3 and fields[2].lower() == want:
-            started = int(fields[0])
-            if best is None or started > best[0]:
-                best = (started, ip.strip())
-    return best[1] if best else None
-
-
-def wait_for_lease(mac, deadline):
-    while time.monotonic() < deadline:
-        ip = lease_ip(LEASES.read_text(), mac) if LEASES.exists() else None
-        if ip:
-            return ip
-        time.sleep(2)
-    raise GuestError(f"no DHCP lease for {mac} before the deadline")
 
 
 def wait_for_port(ip, port, deadline):

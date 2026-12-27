@@ -1,20 +1,10 @@
 # Local configuration for the VM lab controller (scripts/vm/vmctl.py).
 # Copy to build/vm/local.toml (ignored) and adjust. Machine-specific values,
-# VM and snapshot identities belong there, never in this file.
-schema = 1
+# and VM identities, belong there, never in this file.
+schema = 2
 
 # Controller state, worker registry and run evidence. Must stay inside build/vm/.
 state_dir = "build/vm"
-
-# How workers are cloned from a baseline snapshot: "linked" or "full". There is
-# no automatic switch; doctor reports a mode the baseline did not validate.
-clone_strategy = "linked"
-
-# Optional absolute tool paths. Without them the controller uses PATH, then the
-# Parallels Desktop app bundle, and reports which one it chose.
-[parallels]
-# prlctl = "/path/to/prlctl"
-# prlsrvctl = "/path/to/prlsrvctl"
 
 # Seconds. Finite and nested: command <= scenario <= run. Cleanup is the
 # separate window for collecting diagnostics after a timeout or cancellation.
@@ -44,24 +34,17 @@ artifact_mib = 2048
 # Linux workers active at once (default 2: two lab sessions, or a session and
 # a verification), each with the [worker] allocation; a further `worker create
 # linux` waits in line. The macOS slot is one more guest on top. With the
-# values above two sessions need 12 cpus, 24 GiB of memory and 32 GiB of free
+# values above two sessions need 12 cpus, 24 GiB of memory and 48 GiB of free
 # storage at their peak; doctor warns when the host has less.
 [concurrency]
 linux_workers = 2
 
 # Baselines, by guest OS. Each manifest path is relative to state_dir and is
-# written by template promotion (busybee.vm.template/v2).
+# written by template promotion (busybee.vm.template/v3).
 [templates.linux]
 manifest = "templates/linux/manifest.json"
 
-# macOS guests boot only from full clones (APFS makes them copy-on-write), and
-# the lab leases one long-lived macOS guest instead of cloning per run.
-# `template build macos` clones `source`, an operator-prepared macOS VM (Nix,
-# SSH, passwordless sudo for `user`), which the controller first reaches with
-# `bootstrap_key` (relative to state_dir) and then never again.
+# The macOS baseline is built from the public image infra/vm/macos/baseline.json
+# pins. One macOS worker runs at a time.
 [templates.macos]
 manifest = "templates/macos/manifest.json"
-clone_strategy = "full"
-# source = "<your prepared macOS VM>"
-# user = "<its lab account>"
-# bootstrap_key = "keys/<private key authorized for that account>"

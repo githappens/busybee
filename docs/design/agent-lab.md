@@ -1,7 +1,7 @@
 # Autonomous development and verification workflow
 
 This document specifies the intended workflow for agents fixing busybee in
-disposable Parallels VMs. An agent must be able to reproduce an issue, change
+disposable [Tart](https://github.com/openai/tart) VMs. An agent must be able to reproduce an issue, change
 the code, inspect the running terminal UI, and verify the fix on Linux and
 macOS without asking a person to operate its development environment.
 
@@ -23,21 +23,23 @@ those semantics must update that specification in the same pull request.
 ## Ownership and boundaries
 
 All project-specific Nix definitions, provisioning scripts, and test scenarios
-live in this repository. The host supplies existing Nix and Parallels
-installations. The workflow must not import a personal configuration repository,
+live in this repository. The host supplies Nix; the lab keeps its own copy of
+the Tart release pinned in `infra/vm/tart.json` under the ignored `build/`, and
+its VMs in a Tart home of their own under `build/vm/`. A Tart the operator has
+installed, and its VMs, images and caches, are never used. The workflow must not import a personal configuration repository,
 edit or activate host system configuration, or install into the host's global
 tool profile. `nix develop` supplies temporary
 controller tooling; normal Nix store and cache writes are expected.
 
 The public repository contains generic configuration and examples. Actual VM
-identifiers, snapshot IDs, machine paths, and credential references are supplied
+identifiers, machine paths, and credential references are supplied
 through arguments or ignored local configuration. Credentials and private host
 configuration must not appear in committed files or published run artifacts.
 
 | Component | Owns |
 |---|---|
 | Template builder | Reproducible guest provisioning, validation, and baseline versions. |
-| Host controller | Parallels lifecycle, resource limits, deadlines, source transfer, and artifact retention. |
+| Host controller | VM lifecycle, resource limits, deadlines, source transfer, and artifact retention. |
 | Agent | One issue, its branch, and administrative control inside its assigned worker. |
 | Scenario runner | Reproduction steps, assertions, daemon fixtures, and terminal interaction. |
 | Review and merge runner | The shared [review workflow](../development/agent-review.md). |
@@ -57,20 +59,23 @@ The intended layout is:
 flake.nix                      Existing project development shell
 infra/vm/flake.nix              Pinned template and controller tooling
 infra/vm/flake.lock             Template dependency lock
+infra/vm/tart.json              Pinned Tart release; install-tart.sh fetches it
 infra/vm/linux/                NixOS guest and unattended bootstrap definitions
-infra/vm/macos/                Prepared baseline requirements and guest setup
+infra/vm/macos/                Pinned macOS image and guest setup
+infra/vm/probe/                Guest service of the vsock probe
 infra/vm/local.example.toml     Generic local configuration schema
 scripts/vm/                    Controller and its tests
 tests/scenarios/               Executable reproductions and scenario metadata
 build/vm/local.toml            Ignored local configuration
-build/vm/workers/              Disposable VM files and worker registry
+build/vm/registry.json         Every VM the controller owns
+build/vm/tart/                 The lab's Tart home: VMs and cached images
 build/vm/runs/<run-id>/         Exported source changes and verification artifacts
 ```
 
 The root development shell remains the source of project tool versions. The VM
 flake adds provisioning and observation tools without duplicating a separate
 Rust, make, Ninja, or Pueue toolchain for each platform. Ordinary contributors
-can continue using the existing development shell and tests without Parallels.
+can continue using the existing development shell and tests without Tart.
 
 Guest checkouts and build output live on the guest's own filesystem. The
 controller transfers an explicit source revision into each worker and exports
@@ -87,72 +92,74 @@ a system-wide remote-builder configuration. The bootstrap procedure must also
 be scripted, with pinned installer inputs and unattended authentication.
 Ansible is not a second source of guest package and service configuration.
 
-macOS verification starts from a prepared Parallels baseline with Nix, the
-required Apple development tools, and unattended command access. Project tools
-come from the repository's development shell. Routine runs require no
-system-configuration activation. Any OS setup or consent that requires human
-interaction belongs to baseline preparation and is reported by template validation before
-the template becomes eligible for workers.
+macOS verification starts from a published Tart image, pinned by digest, that
+has an account with passwordless sudo and SSH. The controller adds the
+required Apple development tools, Nix and unattended command access without a
+person. Project tools come from the repository's development shell. Routine
+runs require no system-configuration activation, and template validation
+reports anything that would need human interaction before the template becomes
+eligible for workers.
 
 Template preparation follows this sequence:
 
 1. Provision a dedicated template candidate from versioned definitions.
 2. Verify boot, unattended command access, file transfer, terminal control,
-   console capture, required tools, shutdown, and snapshot restoration.
+   console capture, required tools, shutdown, and restoration of the baseline.
 3. Warm dependency caches without starting busybee or Pueue. Remove task state,
    sockets, leases, and credentials introduced by validation.
-4. Shut down cleanly and create a baseline snapshot. Record the guest OS,
+4. Shut down cleanly; the stopped VM is the baseline. Record the guest OS,
    architecture, provisioning revision, lockfile hashes, tool versions,
-   Parallels version, and snapshot identity in a local template manifest.
-5. Clone that snapshot and run a validation scenario. Only a validated
+   Tart version, and VM identity in a local template manifest.
+5. Clone that VM and run a validation scenario. Only a validated
    candidate becomes an eligible baseline. Retain the previous baseline until
    workers that depend on it have finished.
 
-Use linked clones where the guest and installed Parallels version support them.
-If that capability is unavailable, report it and require an explicit full-clone
-configuration; do not silently change the storage or reset strategy. macOS
-guests do not support them: Parallels accepts `prlctl clone --linked`, but its
-macOS engine attaches only the clone's empty overlay disk and the guest does not
-boot. A macOS template manifest never lists `linked` in `clone_modes`.
+Tart clones are copy-on-write on APFS: a clone takes seconds and storage only
+for what it changes. Tart has no snapshots, so a baseline is a VM that is never
+started again. The manifest records a fingerprint of its configuration,
+firmware state and disk; a baseline that no longer matches is refused
+(`baseline_modified`) rather than cloned.
+State written by the retired backend's controller is not converted: the lab
+starts from an empty `build/vm`.
 
-Nix generations describe guest system configuration. Parallels snapshots
-provide the reset of mutable files and runtime state. Updating packages alone
-does not establish a clean test environment. Snapshot restoration targets an
-explicit baseline identity rather than whichever snapshot happens to be latest.
+Nix generations describe guest system configuration. Cloning the baseline
+again provides the reset of mutable files and runtime state. Updating packages
+alone does not establish a clean test environment. A reset targets the
+baseline recorded when the worker was created rather than whichever is
+promoted at the time.
 
-### macOS workers: one leased guest
+### macOS workers: one guest at a time
 
 Apple's licence and its Virtualization framework allow at most two running
-macOS guests per host; starting another fails, and Parallels reports the reason
-only in that VM's log. Operators also run macOS VMs of their own, so the lab
-owns a single macOS slot: one long-lived guest, prepared from the validated
-macOS baseline, leased to one run at a time. macOS workers are not cloned per run.
+macOS guests per host; starting another fails, and Tart names the reason.
+Operators also run macOS VMs of their own, so the lab owns a single macOS
+slot, leased to one run at a time. Within it a macOS worker is a clone of the
+validated baseline like a Linux one, deleted when its run is destroyed.
 
 - **Lease.** `worker create` for macOS waits for the slot and grants it
   exclusively. Exclusion is a lock held by the controller process for the
   lease, so a holder that exits for any reason, including being killed, frees
   the slot. Waiters are served in arrival order and see their queue position.
   The lease carries the usual run ID, ownership record, and deadline.
-- **Reset before every grant.** Each holder starts from the recorded baseline
-  snapshot: stop, restore that snapshot, boot, and wait until command access
-  and the Nix store are ready. A guest that may have been changed since its
-  last reset, including after a holder that never released, is reset before
-  the next grant. Resetting eagerly on release is an allowed optimisation.
-- **Started on demand.** The guest may be stopped while idle, by an operator or
-  after a host restart. Granting a lease starts it when it is not running.
-  Holders do not shut it down; releasing the lease is enough.
+- **A new clone for every grant.** Each holder starts from the recorded
+  baseline, and waits until command access and the Nix store are ready. A
+  guest whose lease process died is removed before the next grant, and its run
+  is recorded as `lease_lost`. Building or validating a macOS template and
+  `probe macos` hold the slot too, and a guest one of them left behind when it
+  was killed is removed the same way. `status` and `worker create` remove such
+  guests on both platforms; a lock held by the process that claimed the guest
+  tells them from one in use.
 - **Evidence first.** A holder halted with uncollected evidence (`retained`,
   `stopped`, `expired`) keeps the slot until it is destroyed, so no grant
-  resets its guest under it.
+  removes its guest under it.
 - **Independent of busybee.** The lease, its queue, and its deadlines are
   controller functions. Busybee is not installed in the baseline and does not
   schedule the lab's own work.
 
-The guest has no Parallels guest tools; SSH is its control channel, and its
-address comes from Parallels' DHCP leases for the VM's MAC address. A guest
-cannot run a macOS release newer than the host. Every reset discards what the
-previous holder downloaded, so the macOS baseline is snapshotted after the
-dependency-warming step above. A reset then costs about the boot time.
+SSH is the control channel of both guests, and the address comes from the
+host's DHCP leases for the VM's MAC address. A guest cannot run a macOS release
+newer than the host. Every clone starts without what an earlier run
+downloaded, so the macOS baseline includes the dependency-warming step above.
 
 ## Run an issue from reproduction to review
 
@@ -161,7 +168,7 @@ dependency-warming step above. A reset then costs about the boot time.
    platform checks. Reuse an existing issue branch and PR when continuing work.
 2. **Allocate a worker.** Validate the selected template, reserve the
    configured worker allocation, which must fit the per-worker `[budget]`,
-   create a clone (macOS: lease the single guest, see §macOS workers), and
+   create a clone (macOS: lease the slot first, see §macOS workers), and
    transfer the checkout. Up to `[concurrency] linux_workers` Linux workers
    (default 2) are active at once, plus the macOS slot; a further creation
    waits in line. Assign a run ID and an overall deadline before execution.
@@ -210,69 +217,69 @@ CLI usable by different agent runners.
 |---|---|
 | `doctor` | Check host prerequisites, local configuration, template eligibility, and available resource budget without changing host configuration. |
 | `template build`, `validate`, `promote` | Provision a candidate, prove its capabilities, and register its baseline version. |
-| `worker create` | Clone an explicit baseline, allocate a run ID, and return the worker identity and deadline, waiting in line while the configured number of Linux workers is active. For macOS, wait for and lease the single guest instead of cloning (§macOS workers). |
+| `worker create` | Clone an explicit baseline, allocate a run ID, and return the worker identity and deadline, waiting in line while the configured number of Linux workers is active. For macOS, lease the single slot first (§macOS workers). |
 | `exec` | Run argv in the guest with a working directory, environment, deadline, separate stdout/stderr, and exit status. |
 | `terminal open`, `send`, `resize`, `capture` | Operate a real PTY; expose input, dimensions, screen cells, images, and a timestamped terminal recording. |
 | `inspect`, `signal` | Read process and daemon state and signal processes belonging to the worker. |
-| `console capture` | Capture the VM display through Parallels, including when command access is unavailable. |
+| `console capture` | Capture the VM display through its display server, including when command access is unavailable. |
 | `collect` | Export source changes and evidence, then acknowledge which artifacts were saved durably. |
-| `worker reset`, `destroy` | Collect first, then restore the recorded baseline or remove the owned clone. For the leased macOS guest, `destroy` releases the lease; the guest itself is kept. |
+| `worker reset`, `destroy` | Collect first, then restore the recorded baseline or remove the owned clone. For macOS, `destroy` also releases the slot. |
+| `smoke`, `probe` | Check the lab itself with two guests at once, and with a guest that has no IP networking (§Smoke checks). |
 
 The shipped entry point is `python3 scripts/vm/vmctl.py [--json] <operation>`
 inside the project development shell, configured by ignored
-`build/vm/local.toml` (copied from `infra/vm/local.example.toml`). Result,
+`build/vm/local.toml` (copied from `infra/vm/local.example.toml`).
+`infra/vm/install-tart.sh` installs the pinned Tart after checking its digest
+and signature; `doctor` reports a missing, unpinned or misconfigured one. Result,
 template and worker schemas and exit codes are documented in
 `scripts/vm/vmctl.py` and `scripts/vm/contracts.py`.
 
 `doctor` and `template build`, `validate` and `promote` have shipped for the
 Linux and macOS templates. `template build linux --arch aarch64` installs NixOS from the
 installer pinned in `infra/vm/linux/installer.json` into a dedicated candidate
-VM with a 16 GiB expanding disk: a typed console command authorizes a run-scoped key on the installer, whose
+VM with a 16 GB sparse disk: a typed console command authorizes a run-scoped key on the installer, whose
 live environment then evaluates and builds `infra/vm/flake.nix`. The candidate
-is warmed, cleaned, shut down and snapshotted. `validate` clones that snapshot
-with the configured strategy and checks each capability on the clone;
+is warmed, cleaned and shut down. `validate` clones it and checks each
+capability on the clone;
 `promote` accepts only a validated candidate and keeps the baseline it
 replaces. Every VM the controller creates is claimed in
-`build/vm/registry.json` before it exists, and no Parallels call changes a VM
+`build/vm/registry.json` before it exists, and no Tart call changes a VM
 that is not claimed there.
 
-macOS has no unattended installer, so its one-time setup is an operator's
-prepared VM, named with the lab account and a bootstrap key in `[templates.macos]`:
-the OS, an account with passwordless sudo, Determinate Nix with an
-unencrypted store, and SSH. `template build macos --arch arm64` requires that
-source to be stopped, full-clones it into an owned candidate (the source is
-only read), removes the clone's host devices and sharing, and provisions it
-over SSH from `infra/vm/macos`: the Command Line Tools pinned in
-`baseline.json` through `softwareupdate`, a neutral host name, and the run's
-own SSH host key and access key in place of the source's, after which the
-bootstrap key no longer opens the candidate. Warming adds `nix develop -c
-cargo fetch` and installs the development shell's coreutils into the
-account's profile for GNU `timeout`, which bounds every exec. A macOS guest
-answers an ACPI stop with a confirmation dialog, so it is shut down from
-inside. Its `validate` adds `nix_store`, which waits for determinate-nixd to
-mount `/nix` after SSH answers, and `dev_tools`, which names each missing
-tool; a PTY there is `/dev/ttys*`. A start refused at Apple's limit is the
-named finding `macos_guest_limit`, read from the VM's `parallels.log`.
-`[templates.macos] clone_strategy` must be `full`; a configuration that would
-clone macOS linked is invalid rather than switched.
+Every guest starts without a shared directory, clipboard or host audio, and
+with its display on a password-protected server (Apple's own, reached through
+Tart's `--vnc-experimental`) from which the console is captured. That server
+listens on every host interface; Tart offers no narrower binding. Its random
+password is only in the VM's log, readable by its owner. A clean shutdown is asked for inside the guest,
+since stopping a VM from the host cuts its power.
+
+`template build macos --arch arm64` clones the image pinned in
+`infra/vm/macos/baseline.json` into an owned candidate. The first build
+downloads it, about 25 GiB. The controller uses the image's published password
+once, to authorize the run's access key, and provisions the candidate over SSH
+from `infra/vm/macos`: the pinned Command Line Tools through `softwareupdate`,
+Nix from its pinned installer with an unencrypted store, a neutral host name,
+and the run's own SSH host key. SSH then takes no password, and Screen
+Sharing is off. Warming adds `nix develop -c cargo fetch` and installs the
+development shell's coreutils into the account's profile for GNU `timeout`,
+which bounds every exec. Its `validate` adds `nix_store`, which waits for
+`/nix` to be mounted after SSH answers, `dev_tools`, which names each missing
+tool, and `closed_logins`, which tries the guest from the host for any way in
+beside its key; a PTY there is `/dev/ttys*`. A start refused at Apple's limit is
+the named finding `macos_guest_limit`.
 
 `worker create macos` takes the slot (§macOS workers): a FIFO ticket under
 `slots/macos/`, then an flock on its `slot.lock`, whose descriptor the run's
 supervisor inherits and holds; a restarted supervisor takes it back only while
-its run still holds the slot, and otherwise records `lease_lost`. The slot
-guest is a full clone of the promoted baseline, registered with the role
-`slot` and its holder, snapshotted before its first start and replaced when
-another baseline is promoted. Each grant restores that snapshot, starts the
-guest and transfers the source; `destroy` collects, stops the guest and
-releases the lease. The guest's disk is the baseline's own and is reverted at
-every grant, so only the host's free storage is checked against `storage_gib`.
+its run still holds the slot, and otherwise records `lease_lost`. The worker is
+then created as a Linux one is. `destroy` collects, deletes the clone and
+releases the lease.
 
 `worker create linux --revision REV [--patch FILE]` claims the worker in the
 registry, naming the baseline it depends on, then clones the promoted
-baseline's snapshot with the configured strategy, applies the `[worker]`
-allocation, and snapshots the clone before it first starts. The run record
-`build/vm/runs/<run-id>/worker.json` holds that reset snapshot, the source
-revision and patch hash, and the run deadline. `[budget]` bounds one VM: each
+baseline and applies the `[worker]` allocation. The run record
+`build/vm/runs/<run-id>/worker.json` holds that baseline and its
+fingerprint, the source revision and patch hash, and the run deadline. `[budget]` bounds one VM: each
 worker's `[worker]` allocation must fit it (and a template build is given
 it). Up to `[concurrency] linux_workers` Linux workers (default 2, at most 16)
 are active at once, each owned by its own run; the macOS slot is apart and
@@ -284,12 +291,11 @@ for up to the run deadline; it then fails `worker_limit`, naming the active
 runs. Admission and the claim are one step under `controller.lock`, so two
 controller processes cannot both take the last place. Only the limit is
 waited out: a storage or baseline refusal returns at once. Each worker's
-`storage_gib` must cover the baseline's disk, which a clone can grow to, and
-the host must have that storage free above what every already-active Linux
+`storage_gib` must cover the Linux baseline's disk, which a clone can grow to, and
+the host must have that storage free above what every already-active
 worker has reserved at its full `storage_gib` when it is admitted. `doctor` reports
 the cap and the peak the configured workers need together (Linux workers and
-the macOS slot, each with the allocation; the slot's disk is its baseline's
-own) and warns (`concurrency_exceeds_host`) when the host has less.
+the macOS slot, each with the allocation) and warns (`concurrency_exceeds_host`) when the host has less.
 The revision travels as a Git bundle with its history and tags, so the guest
 checkout versions its build like the host's. `exec RUN --cwd DIR [--env
 NAME=VALUE] [--timeout S] -- ARGV` quotes every word, bounds the command by
@@ -305,8 +311,8 @@ made since the recorded revision as a bundle, uncommitted and untracked changes
 as a diff, and the digests of the exec logs, each written durably, and lists
 what it could not save. `worker reset` and `destroy` collect first; when
 collection is incomplete they stop the clone and keep it registered, and the
-result is `incomplete_collection`. Reset then restores the snapshot recorded at
-creation and transfers the source again; destroy deletes the clone. Until its
+result is `incomplete_collection`. Reset then clones the baseline recorded at
+creation again and transfers the source again; destroy deletes the clone. Until its
 source is in the guest a worker is `provisioning`: exec refuses it, and reset
 and destroy have nothing to collect from it. Collection
 and the cleanup it precedes run within `deadlines.cleanup`.
@@ -358,7 +364,7 @@ artifacts already saved with a matching digest are acknowledged and only the
 rest is fetched. A repeated destroy, or one whose VM is already gone, succeeds.
 
 `collected.json` is the versioned evidence manifest
-(`busybee.vm.evidence/v3`, `contracts.evidence_errors`): source base, head,
+(`busybee.vm.evidence/v4`, `contracts.evidence_errors`): source base, head,
 status and patch hash, the baseline's provisioning revision, lock hashes and
 tool versions, the allocation and deadline, every command with its argv,
 environment, timings, result and binary digests, process and daemon
@@ -371,15 +377,15 @@ capture with whether its two views agree (§Make UI behavior observable).
 `export RUN` writes a separate publishable copy
 to `runs/<run-id>/public/`: environment values outside an allowlist, tokens and
 keys, machine paths, user and host names, IP and MAC addresses, and VM,
-snapshot and run identities become labelled placeholders, while exit codes,
-timings and output keep their meaning. Bundles and Parallels screenshots cannot
+baseline and run identities become labelled placeholders, while exit codes,
+timings and output keep their meaning. Bundles and display screenshots cannot
 be scanned, so the export lists them by digest instead of copying them. Terminal
 images are rendered from text, so the export redacts each terminal's recording
 and screens with placeholders of the same length, which keeps the timing log
 and the layout valid, and renders its cells and images again from that copy.
 
 `template prune linux|macos` deletes each retained baseline that no registered
-worker or slot was cloned from, and keeps and reports the rest.
+worker was cloned from, and keeps and reports the rest.
 
 `verify --revision REV [--patch FILE] [--platform linux|macos ...]` is step 5
 of §Run an issue: it checks that every required platform (default all) has a
@@ -412,7 +418,37 @@ candidate and its base (default: the merge base with origin/main), or reuses
 complete matrices already bound to exactly that evidence, and writes
 `gates/<id>/gate.json` with a `gate.public.json` beside it.
 
-The unit tests under `scripts/vm/tests` need no Parallels. The acceptance tests
+### Smoke checks
+
+`smoke [--revision REV]` starts two Linux workers of one revision, builds
+busybee in both, and gives each an isolated `pueued` and broker with a state
+directory of its own. Both gate a command at once and see only their own
+state. One guest is then cut off as if its power failed. Its command must not
+report success, the neighbour's must finish undisturbed, and the interrupted
+guest is collected, destroyed and created again from the baseline. No broker of
+the host is involved. A later experiment with sharing a jobserver between
+guests starts from this setup.
+
+`probe linux|macos` checks the path such an experiment would use between host
+and guest. It starts a disposable clone of the baseline with
+`tart run --vsock-socket 4000`, builds the small service in `infra/vm/probe`
+inside it, takes the guest's network down, and makes a round trip through the
+VM's socket on the host. It then suspends and restores the VM and requires an
+answer from the same process. Port 8080 stays free for the Tart Guest Agent.
+The macOS probe waits for the macOS slot like a worker.
+Ordinary workers get no such socket, and SSH remains their control channel.
+
+```sh
+infra/vm/install-tart.sh
+nix develop -c python3 scripts/vm/vmctl.py doctor
+nix develop -c python3 scripts/vm/vmctl.py smoke
+nix develop -c python3 scripts/vm/vmctl.py probe linux
+nix develop -c python3 scripts/vm/vmctl.py probe macos
+```
+
+### Tests of the controller
+
+The unit tests under `scripts/vm/tests` need no Tart. The acceptance tests
 that build, validate and compare real candidates, and drive real workers, run
 against the local config when opted in: `BUSYBEE_VM_LAB=1 python3 -m unittest
 test_real_template test_real_worker test_real_supervision test_real_scenarios
@@ -500,7 +536,7 @@ turn (`credentials_missing`) rather than running unauthenticated. Nothing
 else from the dispatcher's environment enters the guest. The agent is root in
 its guest, so a Claude turn runs with `IS_SANDBOX=1`, without which Claude
 Code refuses to skip its permission prompts as root. No
-credential is written to the worker's disk, its snapshots, the run's evidence
+credential is written to the worker's disk, its baseline, the run's evidence
 or the session's records. Sortie's generated `--mcp-config` names a host-side
 tool server and is dropped, with a notice. A turn is bounded by `timeout(1)`
 in the guest at the worker's remaining run deadline (or `--timeout`), and by
@@ -751,7 +787,7 @@ agent sends the holder pid that `open` reports a `signal`. Artifacts go to
 `state.json`, `recording/{output,input,timing}` and per capture `NNNN.json`
 (zellij's view), `NNNN.cells.json` (the replayed cells and text, and whether
 they agree) and `NNNN.png`. A scenario's terminals are fetched to
-`runs/<run>/terminal/<exec>-<name>/`. Parallels screenshots stay under
+`runs/<run>/terminal/<exec>-<name>/`. Display screenshots stay under
 `console/`. `collect` first brings each terminal's recording and captures up
 to date from the guest, listing any it cannot fetch as missing, and `export`
 carries both kinds of image apart; the capture result names the image an agent
@@ -890,6 +926,6 @@ product agents must not need to modify the runner, global installation, or
 template to verify their issue.
 
 The first implementation preflight must resolve unattended guest access,
-Parallels guest integration, and clone/reset capabilities by exercising them.
+Tart's display and transport, and clone/reset capabilities by exercising them.
 Any unsupported capability is a named environment failure. It does not justify
 quietly switching to the host or weakening a test.

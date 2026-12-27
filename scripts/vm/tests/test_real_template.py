@@ -1,7 +1,7 @@
-"""Acceptance against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Acceptance against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml and leaves the built candidates in
-place (registered, unpromoted) for inspection. CI has no Parallels and skips.
+place (registered, unpromoted) for inspection. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
@@ -23,7 +23,7 @@ def vmctl(*args):
     return json.loads(out.stdout)
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealTemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,7 +32,7 @@ class RealTemplateTests(unittest.TestCase):
 
     def test_linux_template_bootstraps_unattended(self):
         self.assertEqual(self.first["status"], "success", self.first["findings"])
-        self.assertTrue(self.first["data"]["snapshot_id"].startswith("{"))
+        self.assertTrue(self.first["data"]["image_id"])
 
     def test_template_validation_checks_real_capabilities(self):
         result = vmctl("template", "validate", "linux", "--candidate", self.first["data"]["candidate"])

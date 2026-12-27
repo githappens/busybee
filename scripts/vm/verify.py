@@ -34,9 +34,9 @@ import socket
 import contracts
 import evidence
 import guest
-import parallels
 import scenario
 import screen
+import tart
 import template
 import worker
 
@@ -51,7 +51,7 @@ BUSYBEE = "build/debug/busybee"
 # A shell's "command not found": the check never ran.
 NOT_FOUND = 127
 # A worker that stops serving mid-run: expired, unreachable, out of time.
-LOST = (worker.Refused, guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded)
+LOST = (worker.Refused, guest.GuestError, tart.TartError, template.DeadlineExceeded)
 
 
 def applicable(repo, platform):
@@ -224,7 +224,7 @@ class WorkerOps:
     def baseline(self, platform):
         if platform not in self.w.config.get("templates", {}):
             return [contracts.finding("baseline_missing", f"no [templates.{platform}] in the local config")]
-        return self.w.usable_baseline(platform)[2]
+        return self.w.usable_baseline(platform)[1]
 
     def create(self, platform, revision, patch):
         return self.w.create(platform, revision, patch)

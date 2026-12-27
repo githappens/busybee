@@ -23,6 +23,7 @@ env:
   PYTE_VERSION: "0.8.2"
   PILLOW_VERSION: "12.1.1"
   FONTTOOLS_VERSION: "4.61.1"
+  PYCRYPTODOME_VERSION: "3.23.0"
   AGG_VERSION: "1.7.0"
   DEJAVU_VERSION: "2.37"
 
@@ -112,7 +113,8 @@ jobs:
       - name: Install terminal rendering tools
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet "pyte==$PYTE_VERSION" "pillow==$PILLOW_VERSION" "fonttools==$FONTTOOLS_VERSION"
+          python3 -m pip install --quiet "pyte==$PYTE_VERSION" "pillow==$PILLOW_VERSION" "fonttools==$FONTTOOLS_VERSION" \
+            "pycryptodome==$PYCRYPTODOME_VERSION"
           curl -fsSL -o "$HOME/.local/bin/agg" \
             "https://github.com/asciinema/agg/releases/download/v$AGG_VERSION/${{ matrix.agg_asset }}"
           chmod +x "$HOME/.local/bin/agg"

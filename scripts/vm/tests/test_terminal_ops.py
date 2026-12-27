@@ -207,7 +207,7 @@ class TerminalOpsTests(unittest.TestCase):
         collected = self.lab.workers().collect(self.run_id)
         self.assertEqual(collected["status"], "success", collected["findings"])
         manifest = json.loads((self.lab.state / collected["data"]["manifest"]).read_text())
-        self.assertEqual(manifest["schema"], "busybee.vm.evidence/v3")
+        self.assertEqual(manifest["schema"], "busybee.vm.evidence/v4")
         self.assertEqual(contracts.evidence_errors(manifest), [])
         self.assertEqual(manifest["terminals"]["0001"]["captures"][0]["agrees"], True)
         terminal_files = [a for a in manifest["artifacts"] if a.startswith(f"runs/{self.run_id}/terminal/0001/")]

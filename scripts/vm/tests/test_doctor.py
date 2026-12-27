@@ -1,23 +1,23 @@
 from pathlib import Path
+import argparse
 import json
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import contracts
-import parallels
+import lease
+import tart
+from test_tart import FakeTart, VERSION
 import vmctl
 
-LICENSE_KEY = "ABCDEF-123456-SECRET-KEY"
-HOME = "/home/someone-private"
-
 VALID_CONFIG = """\
-schema = 1
+schema = 2
 state_dir = "build/vm"
-clone_strategy = "linked"
 
 [deadlines]
 command = 600
@@ -45,51 +45,22 @@ def manifest(**overrides):
     value = {
         "schema": contracts.TEMPLATE_SCHEMA, "name": "linux", "candidate": "r-20261001T000000Z-abcdef",
         "os": "linux", "arch": "arm64",
-        "vm_id": "{11111111-2222-3333-4444-555555555555}",
-        "snapshot_id": "{66666666-7777-8888-9999-000000000000}",
+        "image": "busybee-lab-baseline", "image_id": "sha256:" + "a" * 64,
         "provisioning_revision": "0123456789abcdef0123456789abcdef01234567",
         "lock_hashes": {"infra/vm/flake.lock": "sha256:00"}, "tools": {"nix": "2.30"},
-        "parallels_version": "27.0.0", "clone_modes": ["linked", "full"],
+        "tart_version": VERSION,
         "validated_at": "2026-10-01T00:00:00Z",
     }
     value.update(overrides)
     return value
 
 
-class RecordingRunner:
-    """Answers the read-only Parallels queries and records every argv."""
-
-    def __init__(self, vms=(), snapshots=None, server=None, fail=False):
-        self.calls = []
-        self.vms = list(vms)
-        self.snapshots = snapshots or {}
-        self.server = server or {"Version": "Desktop 27.0.0-58628", "License": {"state": "valid", "key": LICENSE_KEY},
-                                 "Signed In": "yes", "VM home": f"{HOME}/Parallels", "Hardware Id": "HW-SECRET"}
-        self.fail = fail
-
-    def __call__(self, argv):
-        self.calls.append(list(argv))
-        if self.fail:
-            raise parallels.ParallelsError("dispatcher unavailable")
-        tool, rest = Path(argv[0]).name, argv[1:]
-        if tool == "prlctl" and rest == ["--version"]:
-            return "prlctl version 27.0.0 (58628)\n"
-        if tool == "prlsrvctl" and rest == ["info", "--json"]:
-            return json.dumps(self.server)
-        if tool == "prlctl" and rest == ["list", "--all", "--json"]:
-            # Real `prlctl list` prints bare UUIDs; manifests carry braces.
-            return json.dumps([{"uuid": vm.strip("{}"), "status": "stopped", "name": "x"} for vm in self.vms])
-        if tool == "prlctl" and rest[:1] == ["snapshot-list"]:
-            return json.dumps(self.snapshots.get(rest[1], {}))
-        raise AssertionError(f"unexpected Parallels call {argv}")
-
-
 class FakeHost:
-    def __init__(self, tools=("prlctl", "prlsrvctl")):
+    def __init__(self, tools=("tart",)):
         self.tools = set(tools)
 
     def which(self, name):
-        return f"{HOME}/bin/{name}" if name in self.tools else None
+        raise AssertionError("doctor must not search PATH")
 
     def executable(self, path):
         return Path(path).name in self.tools
@@ -113,7 +84,8 @@ class FakeHost:
 class Repo:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
+        self.fake = FakeTart(self.root / "build/vm")
         (self.root / "build" / "vm").mkdir(parents=True)
 
     def write_config(self, text=VALID_CONFIG):
@@ -132,7 +104,7 @@ class Repo:
 
     def doctor(self, runner=None, host=None, config=None):
         return vmctl.doctor(self.root, config or self.root / "build" / "vm" / "local.toml",
-                            host or FakeHost(), runner or RecordingRunner())
+                            host or FakeHost(), runner or self.fake)
 
 
 def codes(result, severity="error"):
@@ -152,7 +124,7 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("tool_missing", codes(result))
 
         # Invalid config.
-        self.repo.write_config("schema = 1\nstate_dir = 3\n")
+        self.repo.write_config("schema = 2\nstate_dir = 3\n")
         result = self.repo.doctor()
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("config_invalid", codes(result))
@@ -167,42 +139,57 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(codes(result), {"baseline_missing"})
         self.assertEqual(result["status"], "environment_failure")
 
-        # Unsupported clone mode, from the config value itself...
-        self.repo.write_config(VALID_CONFIG.replace('"linked"', '"snapshot"'))
-        result = self.repo.doctor()
-        self.assertIn("clone_mode_unsupported", codes(result))
-        self.assertNotIn("config_invalid", codes(result))
+        def unavailable(argv, timeout, env):
+            raise tart.TartError("unavailable")
 
-        # ...and from a baseline that never proved the configured mode.
+        self.assertIn("tart_unavailable", codes(self.repo.doctor(runner=unavailable)))
+
+    def ready(self):
         self.repo.write_config()
-        self.repo.write_manifest(manifest(clone_modes=["full"]))
-        vm, snap = manifest()["vm_id"], manifest()["snapshot_id"]
-        runner = RecordingRunner(vms=[vm], snapshots={vm: {snap: {"name": "baseline"}}})
-        result = self.repo.doctor(runner=runner)
-        self.assertEqual(codes(result), {"clone_mode_unsupported"})
-        self.assertEqual(result["data"]["templates"]["linux"]["state"], "ineligible")
-
-        # An unreachable Parallels service is not "everything is missing".
-        result = self.repo.doctor(runner=RecordingRunner(fail=True))
-        self.assertIn("parallels_unavailable", codes(result))
+        vm = manifest()["image"]
+        self.repo.fake.add(vm)
+        self.repo.write_manifest(manifest(image_id=self.repo.fake.adapter.fingerprint(vm)))
+        return self.repo.fake.path(vm)
 
     def test_a_ready_host_and_baseline_pass(self):
-        self.repo.write_config()
-        self.repo.write_manifest(manifest())
-        vm, snap = manifest()["vm_id"], manifest()["snapshot_id"]
-        runner = RecordingRunner(vms=[vm], snapshots={vm: {snap: {"name": "baseline"}}})
-        result = self.repo.doctor(runner=runner)
+        self.ready()
+        result = self.repo.doctor()
         self.assertEqual(result["status"], "success", result["findings"])
         self.assertEqual(result["schema"], contracts.RESULT_SCHEMA)
-        self.assertEqual(result["data"]["parallels"]["version"], "27.0.0")
+        self.assertEqual(result["data"]["tart"]["version"], VERSION)
         self.assertEqual(result["data"]["templates"]["linux"]["state"], "ready")
+        self.assertEqual(set(self.repo.fake.tools), {str(self.repo.root / vmctl.TART_APP)})
 
-    def test_a_baseline_whose_snapshot_is_gone_is_missing(self):
+    def test_a_baseline_whose_disk_is_gone_is_missing(self):
+        (self.ready() / "disk.img").unlink()
+        self.assertIn("baseline_missing", codes(self.repo.doctor()))
+
+    def test_a_modified_baseline_is_ineligible(self):
+        (self.ready() / "nvram.bin").write_bytes(b"changed")
+        result = self.repo.doctor()
+        self.assertEqual(codes(result), {"baseline_modified"})
+        self.assertEqual(result["data"]["templates"]["linux"]["state"], "ineligible")
+
+    def test_unpinned_version_is_refused(self):
+        self.ready()
+        self.repo.fake.version = "0.0.1"
+        result = self.repo.doctor()
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertEqual(codes(result), {"tool_version"})
+
+    def test_unsupported_host_is_refused(self):
+        self.ready()
+        host = FakeHost()
+        host.arch = lambda: "x86_64"
+        self.assertEqual(codes(self.repo.doctor(host=host)), {"host_unsupported"})
+
+    def test_missing_home_is_left_absent(self):
         self.repo.write_config()
         self.repo.write_manifest(manifest())
-        vm = manifest()["vm_id"]
-        result = self.repo.doctor(runner=RecordingRunner(vms=[vm], snapshots={vm: {}}))
-        self.assertIn("baseline_missing", codes(result))
+        before = self.repo.tree()
+        self.assertEqual(codes(self.repo.doctor()), {"baseline_missing"})
+        self.assertEqual(self.repo.tree(), before)
+        self.assertEqual(self.repo.fake.calls, [["--version"]])
 
     def test_a_budget_larger_than_the_host_fails(self):
         self.repo.write_config(VALID_CONFIG.replace("cpus = 4", "cpus = 64"))
@@ -231,46 +218,34 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("7 Linux worker(s)", found[0]["message"])
 
     def test_the_macos_slot_counts_toward_the_peak(self):
-        self.repo.write_config(VALID_CONFIG + '\n[templates.macos]\nmanifest = "templates/macos/manifest.json"\n'
-                               'clone_strategy = "full"\n')
+        self.repo.write_config(VALID_CONFIG + '\n[templates.macos]\nmanifest = "templates/macos/manifest.json"\n')
         peak = self.repo.doctor()["data"]["config"]["peak"]
-        # The slot guest's disk is the baseline's own, reverted at each grant.
-        self.assertEqual(peak, {"cpus": 6, "memory_mib": 12288, "storage_gib": 64})
-
-    def test_unlicensed_or_signed_out_parallels_fails(self):
-        self.repo.write_config()
-        server = {"Version": "Desktop 27.0.0-1", "License": {"state": "expired"}, "Signed In": "no"}
-        self.assertIn("parallels_not_authorized", codes(self.repo.doctor(runner=RecordingRunner(server=server))))
+        self.assertEqual(peak, {"cpus": 6, "memory_mib": 12288, "storage_gib": 96})
 
     def test_doctor_is_read_only(self):
-        self.repo.write_config()
-        self.repo.write_manifest(manifest())
-        vm, snap = manifest()["vm_id"], manifest()["snapshot_id"]
-        runner = RecordingRunner(vms=[vm], snapshots={vm: {snap: {}}})
+        self.ready()
         before = self.repo.tree()
-        self.repo.doctor(runner=runner)
-        self.assertEqual(self.repo.tree(), before, "doctor changed files")
-        self.assertTrue(runner.calls)
-        for argv in runner.calls:
-            self.assertTrue(parallels.is_read_only(argv), argv)
+        self.repo.doctor()
+        self.assertEqual(self.repo.tree(), before)
+        self.assertTrue(self.repo.fake.calls)
+        for args in self.repo.fake.calls:
+            self.assertTrue(tart.is_read_only(args), args)
 
     def test_the_adapter_refuses_anything_but_a_query(self):
-        adapter = parallels.Parallels("prlctl", "prlsrvctl", RecordingRunner())
-        for argv in (["prlctl", "start", "x"], ["prlctl", "clone", "x", "--name", "y"],
-                     ["prlctl", "snapshot", "x"], ["prlctl", "snapshot-switch", "x", "-i", "y"],
-                     ["prlsrvctl", "set", "--verbose-log", "on"], ["prlctl", "list", "--all", "--json", "--info"]):
-            self.assertFalse(parallels.is_read_only(argv), argv)
-            with self.assertRaises(parallels.ParallelsError):
-                adapter.query(argv[1:], tool=argv[0])
+        for args in (["run", "x"], ["clone", "x", "y"], ["delete", "x"], ["stop", "x"],
+                     ["set", "x", "--random-mac"], ["list", "--source", "local", "--format", "json", "--extra"]):
+            self.assertFalse(tart.is_read_only(args))
+            with self.assertRaises(tart.TartError):
+                self.repo.fake.adapter.query(args)
+        self.assertEqual(self.repo.fake.calls, [])
 
     def test_human_and_json_output_carry_no_private_values(self):
-        self.repo.write_config()
+        self.ready()
         result = self.repo.doctor()
         for text in (json.dumps(result), vmctl.summary(result)):
-            self.assertNotIn(LICENSE_KEY, text)
-            self.assertNotIn("HW-SECRET", text)
-            self.assertNotIn(HOME, text)
-            self.assertNotIn(str(self.repo.root), text)
+            for private in (str(self.repo.root), manifest()["image"], manifest()["candidate"],
+                            self.repo.fake.adapter.fingerprint(manifest()["image"])):
+                self.assertNotIn(private, text)
 
 
 class ConfigTests(unittest.TestCase):
@@ -309,7 +284,7 @@ class ConfigTests(unittest.TestCase):
             "no linux workers": VALID_CONFIG + "\n[concurrency]\nlinux_workers = 0\n",
             "unbounded linux workers": VALID_CONFIG + "\n[concurrency]\nlinux_workers = 100\n",
             "unknown concurrency key": VALID_CONFIG + "\n[concurrency]\nlinux_workers = 2\nmacos_workers = 2\n",
-            "wrong schema": VALID_CONFIG.replace("schema = 1", "schema = 2"),
+            "wrong schema": VALID_CONFIG.replace("schema = 2", "schema = 1"),
             "state outside build/vm": VALID_CONFIG.replace('"build/vm"', '"build/other"'),
             "absolute state": VALID_CONFIG.replace('"build/vm"', '"/tmp/vm"'),
             "escaping state": VALID_CONFIG.replace('"build/vm"', '"build/vm/../../src"'),
@@ -329,33 +304,25 @@ class ConfigTests(unittest.TestCase):
     def test_a_nested_state_dir_is_allowed(self):
         self.assertEqual(self.errors(VALID_CONFIG.replace('"build/vm"', '"build/vm/state"')), [])
 
-    def test_macos_needs_full_clones_explicitly(self):
-        # Linked macOS clones boot to a black screen; the config must say full
-        # for macOS rather than the controller switching on its own.
-        macos = '\n[templates.macos]\nmanifest = "templates/macos/manifest.json"\n'
-        inherited = self.errors(VALID_CONFIG + macos)
-        self.assertIn("clone_mode_unsupported", [code for code, _ in inherited])
-        full = macos + 'clone_strategy = "full"\nsource = "my-prepared-mac"\nuser = "lab"\n' \
-                       'bootstrap_key = "keys/bootstrap"\n'
-        self.assertEqual(self.errors(VALID_CONFIG + full), [])
-        for name, text in {"linked macos": full.replace('"full"', '"linked"'),
-                           "macos source on linux": VALID_CONFIG.replace(
-                               '[templates.linux]\n', '[templates.linux]\nsource = "x"\n'),
-                           "escaping key": full.replace('"keys/bootstrap"', '"../../../.ssh/id"'),
-                           "absolute key": full.replace('"keys/bootstrap"', '"/etc/key"'),
-                           "numeric user": full.replace('"lab"', '42')}.items():
-            with self.subTest(name):
-                self.assertTrue(self.errors(VALID_CONFIG + text if "linux" not in name else text), name)
+    def test_templates_only_accept_a_manifest(self):
+        mac = VALID_CONFIG + '\n[templates.macos]\nmanifest = "templates/macos/manifest.json"\n'
+        self.assertEqual(self.errors(mac), [])
+        for text in (VALID_CONFIG, mac):
+            for key in ("clone_strategy", "source", "user", "bootstrap_key"):
+                self.assertTrue(self.errors(text + f'{key} = "obsolete"\n'))
+
+    def test_no_other_tart_can_be_configured(self):
+        self.assertTrue(self.errors(VALID_CONFIG + '\n[tart]\npath = "/opt/tart"\n'))
 
 
 class ManifestTests(unittest.TestCase):
     def test_manifest_schema(self):
         self.assertEqual(contracts.manifest_errors(manifest()), [])
-        for broken in (manifest(schema="other"), manifest(os="windows"), manifest(clone_modes=["magic"]),
-                       manifest(clone_modes=[]), {k: v for k, v in manifest().items() if k != "snapshot_id"},
-                       manifest(extra=1), manifest(os="macos", clone_modes=["linked", "full"])):
+        for broken in (manifest(schema="other"), manifest(os="windows"), manifest(image=""),
+                       manifest(image_id="latest"), {k: v for k, v in manifest().items() if k != "image_id"},
+                       manifest(extra=1), manifest(os="macos", clone_modes=["full"])):
             self.assertTrue(contracts.manifest_errors(broken), broken)
-        self.assertEqual(contracts.manifest_errors(manifest(os="macos", clone_modes=["full"])), [])
+        self.assertEqual(contracts.manifest_errors(manifest(os="macos")), [])
 
 
 class ContractTests(unittest.TestCase):
@@ -369,20 +336,17 @@ class ContractTests(unittest.TestCase):
     def test_worker_ownership_record(self):
         run_id = contracts.new_run_id()
         record = {"schema": contracts.WORKER_SCHEMA, "run_id": run_id, "worker": contracts.worker_name(run_id),
-                  "vm_id": "{11111111-2222-3333-4444-555555555555}", "template": "linux",
-                  "snapshot_id": "{66666666-7777-8888-9999-000000000000}", "clone_strategy": "linked",
-                  "candidate": "r-20261001T000000Z-abcdef", "baseline_vm_id": "{22222222-2222-3333-4444-555555555555}",
-                  "reset_snapshot_id": "{77777777-7777-8888-9999-000000000000}", "status": "ready",
+                  "image": manifest()["image"], "image_id": manifest()["image_id"], "template": "linux",
+                  "candidate": manifest()["candidate"], "status": "ready",
                   "allocation": {"cpus": 2, "memory_mib": 4096, "storage_gib": 32, "artifact_mib": 1024},
                   "source": {"revision": "0" * 40, "patch_sha256": None},
                   "created_at": "2026-10-01T00:00:00Z", "deadline": "2026-10-01T02:00:00Z"}
         self.assertEqual(contracts.worker_errors(record), [])
         self.assertTrue(contracts.worker_errors({**record, "worker": "someone-elses-vm"}))
         self.assertTrue(contracts.worker_errors({**record, "deadline": "2026-09-30T00:00:00Z"}))
-        self.assertTrue(contracts.worker_errors({**record, "reset_snapshot_id": "latest"}))
+        self.assertTrue(contracts.worker_errors({**record, "image_id": "latest"}))
         self.assertTrue(contracts.worker_errors({**record, "source": {"revision": "main"}}))
-        # A macOS worker is a lease on the slot guest, not a per-run clone.
-        leased = {**record, "template": "macos", "clone_strategy": "full", "worker": "busybee-lab-macos-slot"}
+        leased = {**record, "template": "macos"}
         self.assertEqual(contracts.worker_errors(leased), [])
         self.assertTrue(contracts.worker_errors({**leased, "worker": "someone-elses-mac"}))
 
@@ -441,6 +405,31 @@ class CliTests(unittest.TestCase):
             self.assertEqual((result["operation"], result["status"]), ("gate", "environment_failure"))
             self.assertEqual({f["code"] for f in result["findings"]}, {"config_missing"})
         self.assertIn("gate", vmctl.CAPABILITIES)
+
+    def test_a_damaged_registry_is_not_taken_for_an_earlier_controller_s(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(config=None)
+            for text, advice in (('{"schema": ', "damaged"), ('{"schema": "busybee.vm.registry/v1"}', "earlier")):
+                Path(tmp, "registry.json").write_text(text)
+                with self.subTest(text), mock.patch.object(vmctl, "load_config", return_value={}), \
+                        mock.patch.object(vmctl, "resolve_tart", return_value="tart"), \
+                        mock.patch.object(contracts, "state_dir", return_value=Path(tmp)):
+                    _, failed = vmctl.connect(Path(tmp), args, None, "status")
+                [found] = failed["findings"]
+                self.assertEqual(found["code"], "registry_invalid")
+                self.assertIn(advice, found["message"])
+
+    def test_a_macos_template_is_built_and_validated_inside_the_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"state_dir": tmp, "deadlines": {"run": 0}}
+            other = lease.Slot(tmp).try_hold()
+            self.addCleanup(other.close)
+            for action in ("build", "validate"):
+                args = argparse.Namespace(name="macos", action=action, candidate="x", arch="arm64", config=None)
+                with self.subTest(action), mock.patch.object(contracts, "state_dir", return_value=Path(tmp)), \
+                        mock.patch.object(vmctl, "connect", return_value=((config, mock.Mock(), mock.Mock()), None)):
+                    result = vmctl.template_operation(Path(tmp), args, mock.Mock())
+                self.assertEqual([f["code"] for f in result["findings"]], ["lease_wait_timeout"])
 
     def test_template_operations_need_a_valid_config(self):
         with tempfile.TemporaryDirectory() as tmp:

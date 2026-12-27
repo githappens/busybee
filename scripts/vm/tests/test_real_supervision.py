@@ -1,9 +1,9 @@
-"""Supervision acceptance against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Supervision acceptance against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml and its promoted Linux baseline. Each
 test kills real controller processes (in their own process groups, never the
 supervisor's) and checks what the detached supervisor did. Every worker a test
-creates is destroyed through the controller. CI has no Parallels and skips.
+creates is destroyed through the controller. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import base64
@@ -26,6 +26,7 @@ VMCTL = REPO / "scripts" / "vm" / "vmctl.py"
 STATE = ROOT / "build" / "vm"
 REAL = os.environ.get("BUSYBEE_VM_LAB") == "1"
 sys.path.insert(0, str(REPO / "scripts" / "vm"))
+from lab_host import host_vms  # noqa: E402
 import worker  # noqa: E402
 
 
@@ -72,11 +73,6 @@ def workers():
     return {e["run_id"] for e in registry().values() if e["role"] == "worker"}
 
 
-def host_vms():
-    listed = subprocess.run(["prlctl", "list", "--all", "--json"], capture_output=True, text=True, check=True)
-    return {"{" + vm["uuid"].strip("{}") + "}": vm["status"] for vm in json.loads(listed.stdout)}
-
-
 def record(run_id):
     return json.loads((STATE / "runs" / run_id / "worker.json").read_text())
 
@@ -86,17 +82,17 @@ def supervisor_pid(run_id):
     return [json.loads(e)["pid"] for e in events if json.loads(e)["event"] == "supervisor_started"][-1]
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealSupervisionTests(unittest.TestCase):
     def setUp(self):
         # Every VM the suite did not create stays, and the registered baseline,
         # the sentinel it owns but must not touch, keeps its state.
         self.assertEqual(workers(), set(), "a worker is already registered; destroy it first")
-        before = host_vms()
-        baselines = {e["vm_id"] for e in registry().values() if e["role"] != "worker"}
+        before = host_vms(ROOT)
+        baselines = {vm for vm, e in registry().items() if e["role"] != "worker"}
 
         def untouched():
-            after = host_vms()
+            after = host_vms(ROOT)
             self.assertLessEqual(set(before), set(after))
             self.assertEqual({k: after[k] for k in baselines}, {k: before[k] for k in baselines})
         self.addCleanup(untouched)
@@ -160,7 +156,7 @@ class RealSupervisionTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 120)
         rec = record(run_id)
         self.assertEqual(rec["status"], "stopped")
-        self.assertEqual(host_vms()[rec["vm_id"]], "stopped")
+        self.assertEqual(host_vms(ROOT)[rec["worker"]], "stopped")
         self.assertIn(f"busybee-lab-{run_id}", registry())
         rdir = STATE / "runs" / run_id
         self.assertTrue(any(p.read_bytes().startswith(b"\x89PNG") for p in rdir.glob("console/*.png")))
@@ -170,7 +166,7 @@ class RealSupervisionTests(unittest.TestCase):
         # Destroy boots it again (the link comes back up), finishes the collection and removes it.
         destroyed = vmctl("worker", "destroy", run_id)
         self.assertEqual(destroyed["status"], "success", destroyed["findings"])
-        self.assertNotIn(rec["vm_id"], host_vms())
+        self.assertNotIn(rec["worker"], host_vms(ROOT))
 
     def test_restart_reconciles_owned_workers(self):
         # 1. The controller dies while creating a worker.
@@ -190,7 +186,7 @@ class RealSupervisionTests(unittest.TestCase):
         self.assertIn(run_id, blocked["findings"][0]["message"])
         for other in others:
             self.assertEqual(vmctl("worker", "destroy", other)["status"], "success")
-        # Parallels may still be finishing the interrupted clone; a destroy retried until then removes it.
+        # Destroy releases the claim of a clone that is gone; one still finishing would show as `vm_unregistered`.
         until(lambda: vmctl("worker", "destroy", run_id)["status"] == "success", 120, "destroy never succeeded")
         self.assertEqual(workers(), set())
 
@@ -232,7 +228,7 @@ class RealSupervisionTests(unittest.TestCase):
         self.assertTrue(any("worktree.diff" in m for m in failed["data"]["missing"]))
         rec = record(run_id)
         self.assertEqual(rec["status"], "retained")
-        self.assertEqual(host_vms()[rec["vm_id"]], "stopped")
+        self.assertEqual(host_vms(ROOT)[rec["worker"]], "stopped")
         first = json.loads(sorted(rdir.glob("collect/*/collected.json"))[-1].read_text())
         saved = set(first["artifacts"])
         self.assertIn(f"runs/{run_id}/exec/0001/stdout", saved)
@@ -246,7 +242,7 @@ class RealSupervisionTests(unittest.TestCase):
         self.assertEqual(len(list(rdir.glob("collect/*"))), 1)  # completed in place, not started over
         diff = next(p for p in sorted(rdir.glob("collect/*/worktree.diff")))
         self.assertIn(b"change", diff.read_bytes())
-        self.assertEqual(host_vms()[rec["vm_id"]], "stopped")
+        self.assertEqual(host_vms(ROOT)[rec["worker"]], "stopped")
         destroyed = vmctl("worker", "destroy", run_id)
         self.assertEqual(destroyed["status"], "success", destroyed["findings"])
 
@@ -302,8 +298,8 @@ class RealSupervisionTests(unittest.TestCase):
         out = STATE / exported["data"]["path"]
         blob = b"".join(p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file())
         private = [secret, str(REPO), str(ROOT), str(Path.home()), getpass.getuser(), socket.gethostname().split(".")[0],
-                   guest_ip, *macs, *(m.upper() for m in macs), rec["worker"], run_id, rec["vm_id"],
-                   rec["vm_id"].strip("{}"), rec["reset_snapshot_id"], rec["baseline_vm_id"]]
+                   guest_ip, *macs, *(m.upper() for m in macs), rec["worker"], run_id, rec["image"],
+                   rec["image_id"]]
         for value in private:
             with self.subTest(value=value):
                 self.assertNotIn(value.encode(), blob)

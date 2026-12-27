@@ -1,10 +1,10 @@
-"""Concurrent Linux workers against the installed Parallels: opt in with BUSYBEE_VM_LAB=1.
+"""Concurrent Linux workers against real Tart VMs: opt in with BUSYBEE_VM_LAB=1.
 
 Uses the developer's build/vm/local.toml and its promoted Linux baseline, with
 `[concurrency] linux_workers` at its default of 2. Two workers are active at
 once, each running its own command; a creation and a verification that find
 both busy wait in line until one is destroyed. Every worker a test creates is
-destroyed through the controller. CI has no Parallels and skips.
+destroyed through the controller. CI has no lab VMs and skips.
 """
 import json
 import subprocess
@@ -26,17 +26,17 @@ def start(*args, err):
                             stdout=subprocess.PIPE, stderr=err, text=True)
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealConcurrencyTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(workers(), set(), "a worker is already registered; destroy it first")
         cap = vmctl("doctor")["data"]["config"]["concurrency"]["linux_workers"]
         self.assertEqual(cap, 2, "these tests fill the default of two Linux workers")
-        before = host_vms()
-        baselines = {e["vm_id"] for e in registry().values() if e["role"] != "worker"}
+        before = host_vms(ROOT)
+        baselines = {vm for vm, e in registry().items() if e["role"] != "worker"}
 
         def untouched():
-            after = host_vms()
+            after = host_vms(ROOT)
             self.assertLessEqual(set(before), set(after))
             self.assertEqual({k: after[k] for k in baselines}, {k: before[k] for k in baselines})
             self.assertEqual(workers(), set(), "a worker outlived its test")
@@ -60,23 +60,23 @@ class RealConcurrencyTests(unittest.TestCase):
             self.assertEqual(result["status"], "success", result["findings"])
 
     def destroy(self, run_id):
-        vm_id = record(run_id)["vm_id"]
+        vm = record(run_id)["worker"]
         result = vmctl("worker", "destroy", run_id)
         self.assertEqual(result["status"], "success", result["findings"])
-        self.assertNotIn(vm_id, host_vms())
+        self.assertNotIn(vm, host_vms(ROOT))
 
     def test_two_linux_workers_run_side_by_side(self):
         # Both creations race; admission and the claim are serialised by the controller lock.
         procs = [start("worker", "create", "linux", "--revision", head(), err=subprocess.DEVNULL) for _ in range(2)]
         a, b = (self.owned(json.loads(p.communicate(timeout=1800)[0])) for p in procs)
-        self.assertNotEqual(record(a)["vm_id"], record(b)["vm_id"])
+        self.assertNotEqual(record(a)["worker"], record(b)["worker"])
         status = vmctl("status")["data"]
         self.assertEqual({(w["run_id"], w["status"], w["vm_state"]) for w in status["workers"]},
                          {(a, "ready", "running"), (b, "ready", "running")})
         self.assertEqual(status["resources"]["linux_workers"], 2)
 
         # Each runs its own command at the same time, and sees only its own guest.
-        # A linked clone keeps its baseline's machine id; its network card's address is its own.
+        # A clone keeps its baseline's machine id; its network card's address is its own.
         script = ('printf %s "$MARK" > /tmp/mark; sleep 20; cat /tmp/mark; echo; '
                   'grep -vh 00:00:00:00:00:00 /sys/class/net/*/address | sort | head -1')
         handles = {run: vmctl("exec", run, "--cwd", "/tmp", f"--env=MARK=mark-{run}", "--detach", "--",

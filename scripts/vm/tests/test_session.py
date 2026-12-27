@@ -1,4 +1,4 @@
-"""Issue sessions without Parallels: a controller double whose guest is a
+"""Issue sessions without Tart: a controller double whose guest is a
 directory on this host, a real git origin, and a fake `gh`. The agent turns
 run real shell commands and the real `lab` client against the real broker."""
 from pathlib import Path

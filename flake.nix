@@ -75,8 +75,9 @@
             # treat as a deny.
             pkgs.jq
             # Agent review packets and harness tests; pyte replays VM lab
-            # terminal recordings into screen cells.
-            (pkgs.python3.withPackages (ps: [ ps.pyte ps.pillow ps.fonttools ]))
+            # terminal recordings into screen cells, pycryptodome logs in to
+            # a lab guest's display.
+            (pkgs.python3.withPackages (ps: [ ps.pyte ps.pillow ps.fonttools ps.pycryptodome ]))
             # Renders those recordings to images, with the pinned font below.
             pkgs.asciinema-agg
           ];

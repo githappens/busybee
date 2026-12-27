@@ -1,8 +1,9 @@
-"""macOS baselines and the leased macOS guest, against fake Parallels and guests.
+"""macOS baselines and the leased macOS guest, against fake Tart and guests.
 
 See docs/design/agent-lab.md §Build and validate templates and §macOS workers.
 """
 from pathlib import Path
+import fcntl
 import json
 import os
 import shutil
@@ -11,98 +12,37 @@ import sys
 import tempfile
 import time
 import unittest
-import uuid
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import contracts
 import guest
 import lease
 import macos
-import parallels
+from test_tart import FakeTart, VERSION
 import registry
 import scenario
 import supervisor
+import tart
 import template
 import terminal_ops
 import worker
 from test_worker import FakeGuest
 
 REPO = Path(__file__).resolve().parents[3]
-SOURCE = "operators-prepared-mac"
-SOURCE_ID = "{99999999-2222-3333-4444-555555555555}"
-CONFIG = {"state_dir": "build/vm", "clone_strategy": "linked",
+CONFIG = {"state_dir": "build/vm",
           "deadlines": {"command": 60, "scenario": 120, "run": 600, "cleanup": 30},
           "budget": {"cpus": 4, "memory_mib": 8192, "storage_gib": 64},
           "worker": {"cpus": 4, "memory_mib": 8192, "storage_gib": 32, "artifact_mib": 64},
-          "templates": {"macos": {"manifest": "templates/macos/manifest.json", "clone_strategy": "full",
-                                  "source": SOURCE, "user": "lab", "bootstrap_key": "keys/bootstrap"}}}
-LIMIT = ("10-03 09:39:16.944 F /macvm:1/ Failed to start: The number of virtual machines exceeds the limit. "
-         "The maximum supported number of active virtual machines has been reached.\n")
-
-
-class Prlctl:
-    """prlctl for macOS VMs: full clones copy the source's current state, and
-    `start` can be made to fail the way Parallels does at the macOS guest limit."""
-
-    def __init__(self, homes):
-        self.homes = homes
-        self.vms = {SOURCE: {"id": SOURCE_ID, "state": "stopped", "snapshots": [], "devices": ["hdd0", "net0",
-                                                                                                "sound0", "usb"]}}
-        self.calls = []
-        self.refuse_start = False
-
-    def home(self, name):
-        path = self.homes / name
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def __call__(self, argv, timeout=None, stdin=None):
-        if argv[1:] == ["list", "--all", "--json"]:
-            return json.dumps([{"uuid": vm["id"].strip("{}"), "status": vm["state"], "name": n}
-                               for n, vm in self.vms.items()])
-        if argv[1:2] == ["--version"]:
-            return "prlctl version 27.0.1 (58670)\n"
-        command, name, rest = argv[1], argv[2], argv[3:]
-        self.calls.append([command, name, *rest])
-        vm = self.vms.get(name)
-        if command == "clone":
-            self.vms[rest[rest.index("--name") + 1]] = {"id": "{" + str(uuid.uuid4()) + "}", "state": "stopped",
-                                                         "snapshots": [], "devices": list(vm["devices"])}
-        elif command == "list":
-            return json.dumps([{"ID": vm["id"].strip("{}"), "State": vm["state"], "Home": f"{self.home(name)}/",
-                                "Hardware": {d: {"mac": "001C42000009", "size": "131072Mb"} for d in vm["devices"]}}])
-        elif command == "set" and "--device-del" in rest:
-            vm["devices"].remove(rest[rest.index("--device-del") + 1])
-        elif command == "start":
-            if self.refuse_start:
-                with open(self.home(name) / "parallels.log", "a") as log:
-                    log.write(LIMIT)
-                raise parallels.ParallelsError("prlctl start exited 255: An unexpected error occurred.")
-            vm["state"] = "running"
-        elif command == "stop":
-            vm["state"] = "stopped"
-        elif command == "delete":
-            del self.vms[name]
-        elif command == "snapshot":
-            snap = "{" + str(uuid.uuid4()) + "}"
-            vm["snapshots"].append(snap)
-            return f"The snapshot with id {snap} has been successfully created.\n"
-        elif command == "snapshot-switch":
-            vm["switched_to"] = rest[rest.index("--id") + 1]
-        elif command == "capture":
-            Path(rest[rest.index("--file") + 1]).write_bytes(b"\x89PNG" + bytes(2048))
-        return ""
-
-    def of(self, name):
-        return [c for c in self.calls if c[1] == name and c[0] != "list"]
+          "templates": {"macos": {"manifest": "templates/macos/manifest.json"}}}
 
 
 class MacGuest:
     """A macOS guest answering the controller's commands. `missing` names the
-    prerequisites it lacks; `marker_survives` breaks snapshot restoration."""
+    prerequisites it lacks; `marker_survives` breaks clone restoration."""
 
-    def __init__(self, prlctl, access_key, missing=()):
-        self.prlctl, self.access_key, self.missing = prlctl, access_key, set(missing)
+    def __init__(self, fake, access_key, missing=()):
+        self.fake, self.access_key, self.missing = fake, access_key, set(missing)
         self.commands, self.users, self.files = [], [], {}
         self.marker_survives = False
         self.vm = None  # the VM this guest answers for, so a shutdown stops it
@@ -111,7 +51,9 @@ class MacGuest:
     def run(self, command, timeout, stdin=None, tty=False, check=True, raw=False):
         self.commands.append((command, stdin))
         status, out = 0, ""
-        if "mount" in command and "/nix" in command:
+        if command == macos.MacLab.HOST_DEVICES:
+            out = "shared-directory" if "isolation" in self.missing else ""
+        elif "mount" in command and "/nix" in command:
             self.nix_after -= 1
             status = 1 if "nix" in self.missing or self.nix_after >= 0 else 0
         elif command.startswith("xcode-select -p"):
@@ -129,7 +71,7 @@ class MacGuest:
         elif command.startswith("bash -s") and stdin and b"pgrep" in stdin:
             out = f"key: {self.access()}\n"
         elif command.startswith("sudo -n shutdown"):
-            self.prlctl.vms[self.vm]["state"] = "stopped"
+            self.fake.vms[self.vm]["state"] = "stopped"
         elif command.startswith("sw_vers"):
             out = "26.6.2\n"
         elif command.startswith("uname -m"):
@@ -171,18 +113,38 @@ class Lab:
         subprocess.run([*git, "tag", "-a", "0.1.0", "-m", "0.1.0"], check=True)
         self.config = config
         self.state = contracts.state_dir(config, self.repo)
-        (self.state / "keys").mkdir(parents=True)
-        (self.state / "keys" / "bootstrap").write_text("not a real key\n")
         self.reg = registry.Registry(self.state)
-        self.prlctl = Prlctl(self.repo / "homes")
-        self.prl = parallels.Parallels("prlctl", "prlsrvctl", self.prlctl, owned=self.reg)
+        self.fake = FakeTart(self.state, self.reg)
+        self.tart = self.fake.adapter
+        self.authorize = mock.Mock()
+        self.pin_path = self.repo / macos.INFRA / "baseline.json"
+        self.pin = json.loads(self.pin_path.read_text())
+        self.pin.update(user="fixture", password="fixture")
+        self.pin_path.write_text(json.dumps(self.pin))
+        port = mock.patch.object(guest, "wait_for_port")
+        port.start()
+        test.addCleanup(port.stop)
+        run = subprocess.run
+
+        def local(argv, **kwargs):
+            if argv[0] == "ssh-keygen":
+                key = Path(argv[-1])
+                key.write_text("fixture")
+                key.with_suffix(".pub").write_text("fixture-public")
+                return
+            return run(argv, **kwargs)
+
+        commands = mock.patch.object(subprocess, "run", local)
+        commands.start()
+        test.addCleanup(commands.stop)
         self.guests = []
         self.connected = []
         self.missing = ()
+        self.ways = []
 
     def connect(self, ip, key, known_hosts, accept_new=False, user="root", posix=False):
-        g = MacGuest(self.prlctl, lambda: self.candidate_key(), self.missing)
-        g.vm = next(n for n, vm in self.prlctl.vms.items() if vm["state"] == "running")
+        g = MacGuest(self.fake, lambda: self.candidate_key(), self.missing)
+        g.vm = next(n for n, vm in self.fake.vms.items() if vm["state"] == "running")
         self.connected.append(g)
         self.guests.append({"key": Path(key).name, "user": user, "posix": posix, "accept_new": accept_new})
         return g
@@ -191,8 +153,9 @@ class Lab:
         return next(self.state.glob("templates/macos/candidates/*/access.pub"))
 
     def mac(self):
-        lab = macos.MacLab(self.repo, self.config, self.prl, self.reg, connect=self.connect,
-                           lease=lambda mac, deadline: "192.0.2.30")
+        lab = macos.MacLab(self.repo, self.config, self.tart, self.reg, connect=self.connect)
+        lab.authorize = self.authorize
+        lab.open_logins = lambda g, timeout: self.ways
         lab.sleep = lambda seconds: None
         return lab
 
@@ -210,27 +173,31 @@ class BuildTests(unittest.TestCase):
     def setUp(self):
         self.lab = Lab(self)
 
-    def test_a_candidate_is_a_full_clone_of_the_source_with_its_own_access(self):
+    def test_candidate_uses_the_pinned_image_and_its_own_access(self):
         run_id = self.lab.built()
         vm = f"busybee-lab-tpl-macos-{run_id}"
-        clone = next(c for c in self.lab.prlctl.calls if c[0] == "clone")
-        self.assertEqual(clone[1], SOURCE)
-        self.assertNotIn("--linked", clone)
-        # The source is only read: nothing else ever touches it.
-        self.assertEqual([c[0] for c in self.lab.prlctl.of(SOURCE)], ["clone"])
+        clone = next(c for c in self.lab.fake.calls if c[0] == "clone")
+        pin = self.lab.pin
+        self.assertEqual(clone, ["clone", pin["image"], vm])
+        self.assertRegex(clone[1], r"@sha256:[0-9a-f]{64}$")
         self.assertEqual(self.lab.reg.get(vm)["role"], "candidate")
-        # Host devices go before the first boot, and the guest is shut down from inside.
-        order = [c[0] if c[0] != "set" else " ".join(c[2:4]) for c in self.lab.prlctl.of(vm)]
-        self.assertLess(order.index("--device-del sound0"), order.index("start"))
-        self.assertNotIn("stop", order)
-        # Provisioning used the operator's bootstrap key once; everything after it the run's own key.
-        self.assertEqual([(g["key"], g["accept_new"]) for g in self.lab.guests], [("bootstrap", True), ("access", False)])
-        self.assertTrue(all(g["user"] == "lab" and g["posix"] for g in self.lab.guests))
-        record = json.loads((template.candidate_dir(self.lab.state, "macos", run_id) / "candidate.json").read_text())
-        self.assertEqual((record["status"], record["guest_user"]), ("built", "lab"))
+        self.assertEqual(self.lab.fake.mutations(pin["image"]), [])
+        changes = self.lab.fake.mutations(vm)
+        self.assertEqual([c[0] for c in changes], ["clone", "set", "set", "run"])
+        for flag in ("--no-audio", "--no-clipboard", "--no-usb-accessories"):
+            self.assertIn(flag, changes[-1])
+        self.assertIn(("sudo -n shutdown -h now", None), self.lab.connected[-1].commands)
+        cdir = template.candidate_dir(self.lab.state, "macos", run_id)
+        self.lab.authorize.assert_called_once_with("192.0.2.30", pin["user"], pin["password"], "fixture-public",
+                                                   cdir / "image_known_hosts", mock.ANY)
+        self.assertEqual([(g["key"], g["accept_new"]) for g in self.lab.guests], [("access", False)] * 2)
+        self.assertTrue(all(g["user"] == pin["user"] and g["posix"] for g in self.lab.guests))
+        record = json.loads((cdir / "candidate.json").read_text())
+        self.assertEqual((record["status"], record["guest_user"]), ("built", pin["user"]))
         manifest = record["manifest"]
-        self.assertEqual((manifest["os"], manifest["arch"], manifest["clone_modes"]), ("macos", "arm64", []))
-        self.assertIn(manifest["snapshot_id"], self.lab.prlctl.vms[vm]["snapshots"])
+        self.assertEqual((manifest["os"], manifest["arch"]), ("macos", "arm64"))
+        self.assertEqual((manifest["image"], manifest["image_id"]), (vm, self.lab.tart.fingerprint(vm)))
+        self.assertEqual(manifest["lock_hashes"]["image"], pin["image"].split("@")[1])
         self.assertIn("command_line_tools", manifest["tools"])
         self.assertIn("infra/vm/macos/provision.sh", manifest["lock_hashes"])
 
@@ -243,29 +210,28 @@ class BuildTests(unittest.TestCase):
         provisioned = self.lab.connected[0].commands
         self.assertTrue(any(b"softwareupdate" in (stdin or b"") for _, stdin in provisioned))
 
-    def test_build_needs_its_source_and_access_configured(self):
-        broken = {**CONFIG, "templates": {"macos": {"manifest": "templates/macos/manifest.json",
-                                                    "clone_strategy": "full"}}}
-        lab = Lab(self, broken)
-        result = lab.mac().build("macos", "arm64")
-        self.assertEqual(result["status"], "environment_failure")
-        self.assertIn("config_invalid", codes(result))
-        self.assertEqual(lab.reg.entries(), {})
-
-    def test_a_running_source_is_not_cloned(self):
-        self.lab.prlctl.vms[SOURCE]["state"] = "running"
+    def test_build_requires_access_to_the_image(self):
+        self.lab.authorize.side_effect = guest.GuestError("image login refused")
         result = self.lab.mac().build("macos", "arm64")
-        self.assertIn("source_running", codes(result))
-        self.assertEqual(self.lab.prlctl.calls, [])
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertIn("image login refused", result["findings"][0]["message"])
+        self.assertEqual(self.lab.reg.entries(), {})
+        self.assertEqual(self.lab.fake.vms, {})
+
+    def test_an_unpinned_source_is_not_cloned(self):
+        self.lab.pin_path.write_text(json.dumps({**self.lab.pin, "image": "image:latest"}))
+        result = self.lab.mac().build("macos", "arm64")
+        self.assertIn("digest", result["findings"][0]["message"])
+        self.assertEqual(self.lab.fake.calls, [])
         self.assertEqual(self.lab.reg.entries(), {})
 
     def test_the_macos_guest_limit_is_a_named_finding(self):
-        self.lab.prlctl.refuse_start = True
+        self.lab.fake.start_error = "exceeds the system limit"
         result = self.lab.mac().build("macos", "arm64")
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("macos_guest_limit", codes(result))
         # The failed candidate is cleaned up through ownership like any other.
-        self.assertEqual(list(self.lab.prlctl.vms), [SOURCE])
+        self.assertEqual(list(self.lab.fake.vms), [])
         self.assertEqual(self.lab.reg.entries(), {})
 
 
@@ -275,7 +241,7 @@ class ValidationTests(unittest.TestCase):
         self.run_id = self.lab.built()
         self.vm = f"busybee-lab-tpl-macos-{self.run_id}"
         self.lab.guests.clear()
-        self.lab.prlctl.calls.clear()
+        self.lab.fake.calls.clear()
 
     def validate(self):
         return self.lab.mac().validate("macos", self.run_id)
@@ -290,20 +256,18 @@ class ValidationTests(unittest.TestCase):
         checks = result["data"]["checks"]
         self.assertEqual(list(checks), list(macos.CAPABILITIES))
         self.assertEqual({c["status"] for c in checks.values()}, {"pass"})
-        for needle in ("nix_store", "dev_tools", "terminal_transport", "console_capture", "snapshot_reset"):
+        for needle in ("nix_store", "dev_tools", "terminal_transport", "console_capture", "clean_reset"):
             self.assertIn(needle, checks)
         self.assertEqual(checks["terminal_transport"]["tty"], "/dev/ttys001")
-        # A full clone of the recorded snapshot, never a linked one, and never from whatever the VM holds now.
         manifest = self.record()["manifest"]
-        switch = next(i for i, c in enumerate(self.lab.prlctl.calls) if c[:2] == ["snapshot-switch", self.vm])
-        clone = next(i for i, c in enumerate(self.lab.prlctl.calls) if c[0] == "clone")
-        self.assertLess(switch, clone)
-        self.assertEqual(self.lab.prlctl.calls[switch][3], manifest["snapshot_id"])
-        self.assertNotIn("--linked", self.lab.prlctl.calls[clone])
-        self.assertEqual(manifest["clone_modes"], ["full"])
+        self.assertTrue(manifest["validated_at"])
+        self.assertEqual(self.lab.tart.fingerprint(self.vm), manifest["image_id"])
+        clones = [c for c in self.lab.fake.calls if c[0] == "clone"]
+        target = clones[0][-1]
+        self.assertEqual(clones, [["clone", self.vm, target], ["clone", self.vm, target]])
         # Access is unattended: the run's key, pinned host key, no bootstrap key.
         self.assertEqual({(g["key"], g["accept_new"]) for g in self.lab.guests}, {("access", False)})
-        self.assertEqual([n for n in self.lab.prlctl.vms if n.startswith("busybee-lab-val-")], [])
+        self.assertEqual([n for n in self.lab.fake.vms if n.startswith("busybee-lab-val-")], [])
 
     def test_the_nix_store_is_awaited_after_boot(self):
         # determinate-nixd mounts /nix some seconds after SSH answers.
@@ -330,7 +294,61 @@ class ValidationTests(unittest.TestCase):
                 text = "\n".join(f["message"] for f in result["findings"])
                 self.assertIn(needle, text)
                 self.assertEqual(self.record()["status"], "rejected")
-                self.assertEqual(self.record()["manifest"]["clone_modes"], [])
+                self.assertIsNone(self.record()["manifest"]["validated_at"])
+
+    def test_a_clone_with_host_devices_is_disposed(self):
+        self.lab.missing = ("isolation",)
+        result = self.validate()
+        self.assertEqual(result["status"], "environment_failure")
+        check = result["data"]["checks"]["host_isolation"]
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("shared-directory", check["reason"])
+        self.assertEqual(list(self.lab.fake.vms), [self.vm])
+        self.assertEqual(list(self.lab.reg.entries()), [self.vm])
+
+    def test_a_clone_that_still_takes_the_published_password_is_rejected(self):
+        self.lab.ways = ["ssh password"]
+        result = self.validate()
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertIn("closed_logins: fail: the guest can be entered without its key: ssh password",
+                      [f["message"] for f in result["findings"]])
+
+    def test_every_way_in_beside_the_key_is_named(self):
+        g = mock.Mock(ip="192.0.2.30", user="fixture", known_hosts="known")
+        for offered, port_open, expected in (("publickey", False, []), ("publickey,password", False, ["ssh password"]),
+                                             ("publickey", True, ["screen sharing"])):
+            refusal = subprocess.CompletedProcess([], 255, "", f"fixture@192.0.2.30: Permission denied ({offered}).")
+            with self.subTest(offered=offered, port_open=port_open), \
+                    mock.patch.object(macos.subprocess, "run", return_value=refusal), \
+                    mock.patch.object(macos.socket, "create_connection", side_effect=None if port_open else OSError):
+                self.assertEqual(macos.open_logins(g, 5), expected)
+                # A shared connection of the user's configuration would answer instead of the guest.
+                self.assertEqual(macos.subprocess.run.call_args.args[0][:3], ["ssh", "-F", "/dev/null"])
+        # No answer is not a closed door.
+        silent = subprocess.CompletedProcess([], 255, "", "Connection refused")
+        with mock.patch.object(macos.subprocess, "run", return_value=silent), self.assertRaises(RuntimeError):
+            macos.open_logins(g, 5)
+
+    def test_a_nix_store_whose_daemon_does_not_answer_is_not_ready(self):
+        # A guest can mount /nix and run nix seconds before the daemon accepts a connection.
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = {"mount": "echo '/dev/disk3s7 on /nix (apfs, local)'",
+                     "nix": f'case "$1" in --version) echo nix ;; *) test -e {tmp}/daemon ;; esac'}
+            for name, body in stubs.items():
+                Path(tmp, name).write_text(f"#!/bin/sh\n{body}\n")
+                Path(tmp, name).chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            def ready():
+                return subprocess.run(["sh", "-c", macos.NIX_READY], env=env, capture_output=True).returncode == 0
+            self.assertFalse(ready())
+            Path(tmp, "daemon").touch()
+            self.assertTrue(ready())
+
+    def test_the_image_login_ignores_the_user_s_ssh_configuration(self):
+        done = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(macos.subprocess, "run", return_value=done) as run:
+            macos.authorize("192.0.2.30", "fixture", "fixture", "fixture-public", self.lab.state / "known_hosts", 5)
+        self.assertEqual(run.call_args.args[0][:3], ["ssh", "-F", "/dev/null"])
 
     def test_a_reset_that_keeps_a_marker_is_rejected(self):
         original = self.lab.connect
@@ -341,13 +359,11 @@ class ValidationTests(unittest.TestCase):
             return g
         self.lab.connect = leaky
         result = self.validate()
-        self.assertIn("snapshot_reset", "\n".join(f["message"] for f in result["findings"]))
+        self.assertIn("clean_reset", "\n".join(f["message"] for f in result["findings"]))
 
 
 CANDIDATE = "r-20261003T000000Z-abcdef"
 BASELINE_VM = f"busybee-lab-tpl-macos-{CANDIDATE}"
-BASELINE_ID = "{11111111-2222-3333-4444-555555555555}"
-BASELINE_SNAPSHOT = "{66666666-7777-8888-9999-000000000000}"
 
 
 class Leases:
@@ -357,28 +373,28 @@ class Leases:
 
     def __init__(self, test):
         self.lab = Lab(test)
-        self.lab.prlctl.vms[BASELINE_VM] = {"id": BASELINE_ID, "state": "stopped", "snapshots": [BASELINE_SNAPSHOT],
-                                            "devices": ["hdd0", "net0"]}
+        self.lab.fake.add(BASELINE_VM, disk=128)
         self.reg, self.state = self.lab.reg, self.lab.state
         self.reg.claim(BASELINE_VM, "candidate", "macos", CANDIDATE, "2026-10-03T00:00:00Z")
-        self.reg.bind(BASELINE_VM, BASELINE_ID)
-        self.promote(CANDIDATE, BASELINE_ID, BASELINE_SNAPSHOT)
+        self.promote(CANDIDATE, BASELINE_VM)
         self.revision = subprocess.run(["git", "-C", str(self.lab.repo), "rev-parse", "HEAD"], capture_output=True,
                                        text=True, check=True).stdout.strip()
         self.guest = FakeGuest()
         self.now = 1_000_000.0
         self.held = {}  # run id -> the descriptor its supervisor holds
+        self.leased = {}  # run id -> the lock that says its supervisor has the lease
         self.supervisors = {}
         test.addCleanup(lambda: [os.close(fd) for fd in self.held.values()])
 
-    def promote(self, candidate, vm_id, snapshot):
+    def promote(self, candidate, image):
         cdir = template.candidate_dir(self.state, "macos", candidate)
         cdir.mkdir(parents=True, exist_ok=True)
         (cdir / "candidate.json").write_text(json.dumps({"run_id": candidate, "guest_user": "operator7"}))
         template._write_json(template.manifest_path(self.state, "macos"), {
             "schema": contracts.TEMPLATE_SCHEMA, "name": "macos", "candidate": candidate, "os": "macos",
-            "arch": "arm64", "vm_id": vm_id, "snapshot_id": snapshot, "provisioning_revision": "0" * 40,
-            "lock_hashes": {}, "tools": {}, "parallels_version": "27.0.1", "clone_modes": ["full"],
+            "arch": "arm64", "image": image, "image_id": self.lab.tart.fingerprint(image),
+            "provisioning_revision": "0" * 40,
+            "lock_hashes": {}, "tools": {}, "tart_version": VERSION,
             "validated_at": "2026-10-03T00:00:00Z"})
 
     def clock(self):
@@ -390,6 +406,8 @@ class Leases:
     def supervise(self, run_id, lease=None):
         if lease is not None:
             self.held[run_id] = os.dup(lease.fileno())
+            self.leased[run_id] = open(worker.lease_lock(self.state, run_id), "a")
+            fcntl.flock(self.leased[run_id], fcntl.LOCK_EX | fcntl.LOCK_NB)
         if run_id not in self.supervisors:
             self.supervisors[run_id] = supervisor.Supervisor(self.workers(), run_id,
                                                              alive=lambda pid: pid in self.guest.live)
@@ -403,10 +421,15 @@ class Leases:
 
     def kill_supervisor(self, run_id):
         os.close(self.held.pop(run_id))
+        self.leased.pop(run_id).close()
+
+    def connect(self, record, deadline):
+        self.guest.vm = self.lab.fake.vms[record["worker"]]
+        return self.guest
 
     def workers(self):
-        return worker.Workers(self.lab.repo, CONFIG, self.lab.prl, self.reg, lambda path: 500,
-                              connect=lambda record, info, deadline: self.guest, supervise=self.supervise,
+        return worker.Workers(self.lab.repo, CONFIG, self.lab.tart, self.reg, lambda path: 500,
+                              connect=self.connect, supervise=self.supervise,
                               clock=self.clock, sleep=self.sleep, slot_wait_s=5)
 
     def create(self):
@@ -416,50 +439,52 @@ class Leases:
         return result["data"]["run_id"]
 
     def slot(self):
-        return [n for n, e in self.reg.entries().items() if e["role"] == "slot"]
+        return [n for n, e in self.reg.entries().items() if e["role"] == "worker" and e["template"] == "macos"]
 
 
 class LeaseTests(unittest.TestCase):
     def setUp(self):
         self.l = Leases(self)
-        self.prlctl = self.l.lab.prlctl
+        self.fake = self.l.lab.fake
 
     def record(self, run_id):
         return json.loads((worker.run_dir(self.l.state, run_id) / "worker.json").read_text())
 
-    def test_a_macos_worker_leases_the_slot_instead_of_cloning(self):
+    def test_a_macos_worker_leases_the_slot_for_its_own_clone(self):
         first = self.l.create()
         [slot] = self.l.slot()
-        self.assertTrue(slot.startswith(contracts.SLOT_PREFIX))
+        self.assertEqual(slot, contracts.worker_name(first))
         entry = self.l.reg.get(slot)
-        self.assertEqual((entry["holder"], entry["parent"]), (first, BASELINE_ID))
+        self.assertEqual((entry["run_id"], entry["parent"]), (first, BASELINE_VM))
         record = self.record(first)
         self.assertEqual(contracts.worker_errors(record), [])
-        self.assertEqual((record["worker"], record["clone_strategy"]), (slot, "full"))
-        self.assertIn(record["reset_snapshot_id"], self.prlctl.vms[slot]["snapshots"])
+        self.assertEqual((record["worker"], record["image"]), (slot, BASELINE_VM))
+        self.assertEqual(record["image_id"], self.l.lab.tart.fingerprint(BASELINE_VM))
         self.assertEqual(self.l.workers().destroy(first)["status"], "success")
-        # Released: the guest is kept and stopped, the lease is gone.
-        self.assertIn(slot, self.prlctl.vms)
-        self.assertEqual(self.prlctl.vms[slot]["state"], "stopped")
-        self.assertIsNone(self.l.reg.get(slot)["holder"])
+        self.assertNotIn(slot, self.fake.vms)
+        self.assertIsNone(self.l.reg.get(slot))
         self.assertEqual(self.record(first)["status"], "destroyed")
         second = self.l.create()
-        self.assertEqual(self.l.slot(), [slot])
-        self.assertEqual(self.record(second)["worker"], slot)
-        clones = [c for c in self.prlctl.calls if c[0] == "clone"]
-        self.assertEqual(len(clones), 1)
-        self.assertNotIn("--linked", clones[0])
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.l.slot(), [contracts.worker_name(second)])
+        clones = [c for c in self.fake.calls if c[0] == "clone"]
+        self.assertEqual(clones, [["clone", BASELINE_VM, contracts.worker_name(r)] for r in (first, second)])
+
+    def test_macos_reserves_storage_for_linux_admission(self):
+        self.l.create()
+        workers = self.l.workers()
+        workers.free_gib = lambda path: 63
+        self.assertIn("storage_exhausted", codes(workers._admit("worker create", "linux")))
 
     def test_every_grant_restores_the_slot_before_the_guest_is_used(self):
         for _ in range(2):
-            before = len(self.prlctl.calls)
+            before = len(self.fake.calls)
             run_id = self.l.create()
             record = self.record(run_id)
-            calls = [c[0] for c in self.prlctl.calls[before:] if c[1] == record["worker"] and c[0] != "list"]
-            # Restored to the recorded snapshot, then started on demand.
-            self.assertEqual(calls[-2:], ["snapshot-switch", "start"])
-            switch = next(c for c in reversed(self.prlctl.calls) if c[0] == "snapshot-switch")
-            self.assertEqual(switch[3], record["reset_snapshot_id"])
+            changes = self.fake.mutations(record["worker"])
+            self.assertEqual(changes[0], ["clone", record["image"], record["worker"]])
+            self.assertIn(changes[0], self.fake.calls[before:])
+            self.assertEqual(changes[-1][0], "run")
             self.assertEqual(self.l.workers().destroy(run_id)["status"], "success")
 
     def test_the_slot_is_not_counted_against_the_linux_workers(self):
@@ -469,31 +494,187 @@ class LeaseTests(unittest.TestCase):
             run_id = contracts.new_run_id()
             worker.run_dir(self.l.state, run_id).mkdir(parents=True)
             self.l.reg.claim(contracts.worker_name(run_id), "worker", "linux", run_id, "2026-10-01T00:00:00Z",
-                             parent=BASELINE_ID)
+                             parent=BASELINE_VM)
         run_id = self.l.create()
-        self.assertEqual(self.l.reg.get(self.l.slot()[0])["holder"], run_id)
+        self.assertEqual(self.l.reg.get(self.l.slot()[0])["run_id"], run_id)
 
     def test_a_second_lease_waits_in_line(self):
         first = self.l.create()
         result = self.l.workers().create("macos", self.l.revision)
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("lease_wait_timeout", codes(result))
-        self.assertEqual(self.l.reg.get(self.l.slot()[0])["holder"], first)
+        self.assertEqual(self.l.reg.get(self.l.slot()[0])["run_id"], first)
 
     def test_a_holder_that_died_frees_the_slot_and_the_next_grant_resets(self):
         dead = self.l.create()
         self.l.kill_supervisor(dead)  # SIGKILL: its descriptor closes, its record still says ready
-        before = len(self.prlctl.calls)
+        before = len(self.fake.calls)
         after = self.l.create()
         self.assertEqual(self.record(dead)["status"], "failed")
         self.assertIn("lease_lost", [e["event"] for e in self.l.workers().events(dead)])
-        self.assertEqual(self.l.reg.get(self.l.slot()[0])["holder"], after)
-        self.assertIn("snapshot-switch", [c[0] for c in self.prlctl.calls[before:]])
+        self.assertEqual(self.l.reg.get(self.l.slot()[0])["run_id"], after)
+        calls = self.fake.calls[before:]
+        self.assertLess(calls.index(["delete", contracts.worker_name(dead)]),
+                        calls.index(["clone", BASELINE_VM, contracts.worker_name(after)]))
+        self.assertNotIn(contracts.worker_name(dead), self.fake.vms)
         # The dead holder can no longer reach the guest, and destroying it changes nothing of the new lease.
         with self.assertRaises(worker.Refused):
             self.l.workers().exec(dead, ["true"], "/", {}, 10)
         self.assertEqual(self.l.workers().destroy(dead)["status"], "success")
-        self.assertEqual(self.l.reg.get(self.l.slot()[0])["holder"], after)
+        self.assertEqual(self.l.reg.get(self.l.slot()[0])["run_id"], after)
+
+    def operation_vm(self, name, role="validation", status=None, killed=True):
+        """The guest of a probe, validation or template build, whose controller
+        was killed unless told otherwise."""
+        run_id = contracts.new_run_id()
+        vm = f"{registry.PREFIX}{'tpl' if role == 'candidate' else 'val'}-{name}-{run_id}"
+        if status:
+            cdir = template.candidate_dir(self.l.state, name, run_id)
+            cdir.mkdir(parents=True)
+            template._write_json(cdir / "candidate.json", {"run_id": run_id, "vm": vm, "status": status})
+        self.l.reg.claim(vm, role, name, run_id, "2026-10-01T00:00:00Z")
+        self.fake.add(vm, state="running")
+        if killed:
+            os.close(self.l.reg.live.pop(vm))  # what the kernel does when the process ends
+        return vm
+
+    def test_a_clone_a_killed_probe_left_is_removed_before_the_next_grant(self):
+        vm = self.operation_vm("macos")
+        self.l.create()
+        self.assertNotIn(vm, self.fake.vms)
+        self.assertIsNone(self.l.reg.get(vm))
+
+    def test_a_guest_a_killed_build_left_is_removed_before_the_next_grant(self):
+        vm = self.operation_vm("macos", role="candidate", status="building")
+        self.l.create()
+        self.assertNotIn(vm, self.fake.vms)
+        self.assertIsNone(self.l.reg.get(vm))
+        [record] = [json.loads(p.read_text()) for p in self.l.state.glob("templates/macos/**/candidate.json")
+                    if vm in p.read_text()]
+        self.assertEqual(record["status"], "failed")
+
+    def test_built_candidates_are_never_taken_for_abandoned(self):
+        for status in ("built", "validated", "rejected"):
+            vm = self.operation_vm("macos", role="candidate", status=status)
+            self.l.workers().status()
+            self.assertIsNone(self.l.workers()._slot_blocked())
+            self.assertIn(vm, self.fake.vms, status)
+
+    def test_a_clone_whose_console_cannot_be_saved_still_frees_the_slot(self):
+        vm = self.operation_vm("macos")
+        with mock.patch.object(self.l.lab.tart, "capture", side_effect=tart.TartError("no display")):
+            self.assertIsNone(self.l.workers()._slot_blocked())
+        self.assertNotIn(vm, self.fake.vms)
+
+    def test_status_removes_what_a_killed_operation_left_and_nothing_in_use(self):
+        self.l.now = 2_000_000_000.0  # past every deadline: a host that slept is no reason to delete
+        gone, live = self.operation_vm("linux"), self.operation_vm("linux", killed=False)
+        status = self.l.workers().status()
+        self.assertIn("abandoned_vm", codes(status))
+        self.assertNotIn(gone, self.fake.vms)
+        self.assertIn(live, self.fake.vms)
+        self.assertIn(BASELINE_VM, self.fake.vms)
+
+    def test_a_dead_holder_s_guest_is_left_to_the_operation_using_it(self):
+        dead = self.l.create()
+        self.l.kill_supervisor(dead)
+        with worker.locked(self.l.workers()._lock(dead)):
+            result = self.l.workers().create("macos", self.l.revision)
+        self.assertIn("lease_wait_timeout", codes(result))
+        self.assertIn("in use", result["findings"][0]["message"])
+        self.assertIn(contracts.worker_name(dead), self.fake.vms)
+
+    def test_evidence_kept_just_before_the_slot_is_checked_stays(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        workers, real = self.l.workers(), worker.locked
+
+        def retained_first(path, wait=True):
+            if path == workers._lock(run_id):  # a collection that ended just now
+                record = self.record(run_id)
+                worker.template._write_json(worker.run_dir(self.l.state, run_id) / "worker.json",
+                                            {**record, "status": "retained"})
+            return real(path, wait)
+        with mock.patch.object(worker, "locked", retained_first):
+            self.assertIn("uncollected evidence", workers._slot_blocked())
+        self.assertIn(contracts.worker_name(run_id), self.fake.vms)
+
+    def test_a_reset_of_a_retained_worker_takes_the_lease_back(self):
+        run_id = self.l.create()
+        self.l.guest.fail_on = "diff --cached"
+        self.assertEqual(self.l.workers().destroy(run_id)["status"], "incomplete_collection")
+        self.l.settle()
+        self.assertNotIn(run_id, self.l.held)  # halted, with nothing left to watch
+        self.l.guest.fail_on = None
+        self.l.supervisors.clear()
+        self.assertEqual(self.l.workers().reset(run_id)["status"], "success")
+        self.assertIn(run_id, self.l.held)
+        self.assertIn("lease_wait_timeout", codes(self.l.workers().create("macos", self.l.revision)))
+        self.assertEqual(self.record(run_id)["status"], "ready")
+
+    def test_a_reset_after_the_supervisor_died_takes_the_lease_back(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        self.assertEqual(self.l.workers().reset(run_id)["status"], "success")
+        self.assertIn(run_id, self.l.held)
+
+    def test_a_reset_is_not_fooled_by_a_supervisor_without_the_lease(self):
+        # `vmctl status` started one meanwhile; it gives way as soon as it looks.
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        with worker.locked(worker.run_dir(self.l.state, run_id) / "supervisor.lock"):
+            self.assertEqual(self.l.workers().reset(run_id)["status"], "success")
+        self.assertIn(run_id, self.l.held)
+
+    def test_a_reset_reads_the_worker_once_it_has_its_lock(self):
+        run_id = self.l.create()
+        workers, real = self.l.workers(), worker.locked
+
+        def destroyed_first(path, wait=True):
+            if path == workers._lock(run_id):
+                with mock.patch.object(worker, "locked", real):
+                    self.assertEqual(self.l.workers().destroy(run_id)["status"], "success")
+            return real(path, wait)
+        with mock.patch.object(worker, "locked", destroyed_first), self.assertRaises(worker.Refused) as refused:
+            workers.reset(run_id)
+        self.assertEqual(refused.exception.code, "target_not_owned")
+        self.assertNotIn(contracts.worker_name(run_id), self.fake.vms)
+
+    def test_a_reset_gives_up_when_the_slot_stays_taken(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        other = self.l.workers().slot.try_hold()
+        self.addCleanup(other.close)
+        result = self.l.workers().reset(run_id)
+        self.assertEqual(codes(result), {"reset_incomplete"})
+        self.assertIn("slot", result["findings"][0]["message"])
+        self.assertNotEqual(self.record(run_id)["status"], "ready")
+
+    def serve(self, run_id, lease_fd=None):
+        """What each tick of a real supervisor process's loop saw: whether the
+        run's lease lock was held."""
+        seen = []
+
+        def tick(watch):
+            seen.append(worker.held(worker.lease_lock(self.l.state, run_id)))
+            return False
+        with mock.patch.object(supervisor.Supervisor, "tick", tick), mock.patch.object(supervisor.time, "sleep"):
+            supervisor.serve(self.l.workers(), run_id, lease_fd)
+        return seen
+
+    def test_a_supervisor_says_that_it_holds_the_lease(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.assertEqual(self.serve(run_id), [True])  # taken back
+        held = self.l.workers().slot.try_hold()
+        self.addCleanup(held.close)
+        self.assertEqual(self.serve(run_id, held.fileno()), [True])  # inherited
+        self.assertFalse(worker.held(worker.lease_lock(self.l.state, run_id)))
+        with worker.locked(self.l.workers()._lock(run_id)):  # started without it during a reset
+            self.assertEqual(self.serve(run_id), [])
 
     def test_a_restarted_supervisor_takes_its_lease_back_only_while_it_holds_it(self):
         run_id = self.l.create()
@@ -571,29 +752,28 @@ class LeaseTests(unittest.TestCase):
         self.assertIn(kept, "\n".join(f["message"] for f in blocked["findings"]))
 
     def test_a_slot_guest_that_cannot_be_prepared_is_removed(self):
-        self.l.lab.prlctl.vms[BASELINE_VM]["devices"].append("usb")
+        self.fake.start_error = "usb isolation failed"
         result = self.l.workers().create("macos", self.l.revision)
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("usb", result["findings"][0]["message"])
         self.assertEqual(self.l.slot(), [])
-        self.assertEqual([n for n in self.prlctl.vms if n.startswith(contracts.SLOT_PREFIX)], [])
+        self.assertEqual(list(self.fake.vms), [BASELINE_VM])
 
     def test_a_new_baseline_replaces_an_idle_slot(self):
         old = self.l.create()
         [slot] = self.l.slot()
         self.l.workers().destroy(old)
-        new_vm, new_id, new_snap = f"busybee-lab-tpl-macos-{contracts.new_run_id()}", \
-            "{33333333-2222-3333-4444-555555555555}", "{44444444-7777-8888-9999-000000000000}"
-        self.prlctl.vms[new_vm] = {"id": new_id, "state": "stopped", "snapshots": [new_snap], "devices": ["hdd0", "net0"]}
-        self.l.reg.claim(new_vm, "candidate", "macos", new_vm[-25:], "2026-10-03T00:00:00Z")
-        self.l.reg.bind(new_vm, new_id)
-        self.l.promote(new_vm[-25:], new_id, new_snap)
+        candidate = contracts.new_run_id()
+        new_vm = f"busybee-lab-tpl-macos-{candidate}"
+        self.fake.add(new_vm)
+        self.l.reg.claim(new_vm, "candidate", "macos", candidate, "2026-10-03T00:00:00Z")
+        self.l.promote(candidate, new_vm)
         run_id = self.l.create()
         [replacement] = self.l.slot()
         self.assertNotEqual(replacement, slot)
-        self.assertNotIn(slot, self.prlctl.vms)
-        self.assertEqual(self.l.reg.get(replacement)["parent"], new_id)
-        self.assertEqual(self.record(run_id)["candidate"], new_vm[-25:])
+        self.assertNotIn(slot, self.fake.vms)
+        self.assertEqual(self.l.reg.get(replacement)["parent"], new_vm)
+        self.assertEqual(self.record(run_id)["candidate"], candidate)
 
 
 class MacWorkerTests(unittest.TestCase):
@@ -656,7 +836,9 @@ class QueueTests(unittest.TestCase):
         self.assertIsNotNone(held)
         self.assertIsNone(self.slot.try_hold())
         held.close()
-        self.assertIsNotNone(self.slot.try_hold())
+        again = self.slot.try_hold()
+        self.assertIsNotNone(again)
+        again.close()
 
     def test_a_waiter_reports_its_position(self):
         held = self.slot.try_hold()

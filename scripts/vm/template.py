@@ -18,17 +18,14 @@ import urllib.request
 
 import contracts
 import guest
-import parallels
 import registry
+import tart
 
-# Devices a worker must not have: each one reaches into the host and some
-# raise macOS privacy prompts when the VM starts.
-HOST_DEVICES = ("sound0", "usb", "serial0")
-CAPABILITIES = ("host_isolation", "boot", "command_access", "file_roundtrip", "terminal_transport", "console_capture",
-                "task_state", "shutdown", "snapshot_reset")
-# The guest disk, expanding. A built worker uses about 7.5 GiB, most of it the
-# dev shell in the Nix store; this leaves room for release builds and tests.
-DISK_MIB = 16 * 1024
+CAPABILITIES = ("boot", "host_isolation", "command_access", "file_roundtrip", "terminal_transport", "console_capture",
+                "task_state", "shutdown", "clean_reset")
+# The guest disk in Tart's GB, sparse. A built worker uses about 7.5 GiB, most of it
+# the dev shell in the Nix store; this leaves room for release builds and tests.
+DISK_GB = 16
 INFRA = Path("infra/vm")
 GUEST_CHECKOUT = "/root/busybee"
 INSTALLER_BOOT_S = 300
@@ -37,6 +34,10 @@ TYPE_RETRIES = 3
 
 class DeadlineExceeded(RuntimeError):
     pass
+
+
+class BaselineModified(RuntimeError):
+    code = "baseline_modified"
 
 
 def candidate_dir(state, name, run_id):
@@ -108,8 +109,8 @@ def promote(state, name, run_id):
                                 [contracts.finding("baseline_invalid", "; ".join(errors))])
     current = manifest_path(state, name)
     if current.is_file():
-        # The replaced baseline's VM and snapshot stay: workers cloned from it
-        # keep their parent until they are destroyed.
+        # The replaced baseline's VM stays: workers cloned from it are reset
+        # from it until they are destroyed.
         retained_path = current.parent / "retained.json"
         retained = json.loads(retained_path.read_text()) if retained_path.is_file() else []
         _write_json(retained_path, retained + [json.loads(current.read_text())])
@@ -118,30 +119,29 @@ def promote(state, name, run_id):
                             data={"manifest": record["manifest"]})
 
 
-def prune(state, name, prl, reg):
+def prune(state, name, tarts, reg):
     """Delete retained baselines no registered clone depends on; keep and report the rest."""
     retained_path = manifest_path(state, name).parent / "retained.json"
     retained = json.loads(retained_path.read_text()) if retained_path.is_file() else []
     current_path = manifest_path(state, name)
-    current = json.loads(current_path.read_text())["vm_id"] if current_path.is_file() else None
+    current = json.loads(current_path.read_text())["image"] if current_path.is_file() else None
     kept, pruned, findings = [], [], []
     for baseline in retained:
-        vm_id = baseline["vm_id"]
-        users = sorted(n for n, e in reg.entries().items() if e.get("parent") == vm_id)
-        vm = reg.name_for(vm_id)
-        if vm_id == current:
+        vm = baseline["image"]
+        users = sorted(n for n, e in reg.entries().items() if e.get("parent") == vm)
+        if vm == current:
             findings.append(contracts.finding("retained_is_current", f"retained {baseline['candidate']} is the "
                                               f"current {name} baseline; it stays", "warning"))
         elif users:
             findings.append(contracts.finding("retained_in_use", f"retained {baseline['candidate']} stays: "
                                               f"{', '.join(users)} cloned from it", "warning"))
-        elif vm is None:
+        elif not reg.owns(vm):
             findings.append(contracts.finding("retained_not_owned", f"retained {baseline['candidate']} has no "
                                               "registered VM; it was not touched"))
         else:
             try:
-                prl.delete(vm)
-            except parallels.ParallelsError as err:
+                tarts.delete(vm)
+            except tart.TartError as err:
                 findings.append(contracts.finding("cleanup_incomplete", f"{vm} stays registered: {err}"))
             else:
                 reg.release(vm)
@@ -160,7 +160,7 @@ def _sha256(path):
 
 
 class Lab:
-    """Template operations against real Parallels, bounded by the config's
+    """Template operations against real VMs, bounded by the config's
     deadlines. `connect` makes a guest.Guest and `lease` finds a VM's address;
     tests substitute them. Subclasses (macos.MacLab) override the hooks below
     the guest OS decides: how a guest boots, is reached, identifies itself and
@@ -168,16 +168,22 @@ class Lab:
     OS = "linux"
     CAPABILITIES = CAPABILITIES
     TTY = "/dev/pts/"
+    # Prints what reaches into the host: its audio, a shared directory. Every
+    # Tart guest has a sound card; without host audio it is a speaker that
+    # discards what it is given, and with it there is a capture stream too.
+    HOST_DEVICES = ("grep -qs capture /proc/asound/pcm && echo microphone; "
+                    "grep -l virtiofs /sys/bus/virtio/devices/*/driver/uevent 2>/dev/null; "
+                    "awk '$3 == \"virtiofs\" {print $2}' /proc/mounts; true")
 
-    def __init__(self, repo, config, prl, reg, connect=guest.Guest, lease=guest.wait_for_lease, root=None):
+    def __init__(self, repo, config, tarts, reg, connect=guest.Guest, lease=None, root=None):
         # `repo` holds the controller's own code; `root` the checkout whose
         # build/vm state it operates on. They differ when the controller runs
         # from a trusted snapshot (docs/design/agent-lab.md §Agent sessions).
-        self.repo, self.config, self.prl, self.reg = Path(repo), config, prl, reg
+        self.repo, self.config, self.tart, self.reg = Path(repo), config, tarts, reg
         self.root = Path(root) if root else self.repo
         self.state = contracts.state_dir(config, self.root)
         self.deadline = None
-        self.open_guest, self.lease = connect, lease
+        self.open_guest, self.lease = connect, lease or tarts.address
 
     # Deadlines: the whole operation gets `run`; one command gets `command`,
     # one long step (install, warm) gets `scenario`; none outlives the run.
@@ -200,46 +206,30 @@ class Lab:
     def _wait_state(self, vm, state, seconds):
         until = self._until(seconds)
         while time.monotonic() < until:
-            if self.prl.info(vm)["state"] == state:
+            if self.tart.info(vm)["state"] == state:
                 return
             time.sleep(2)
         raise DeadlineExceeded(f"{vm} did not reach {state}")
 
-    def _shutdown(self, vm):
-        self.prl.stop(vm)
-        self._wait_state(vm, "stopped", self.config["deadlines"]["command"])
-
     def _dispose(self, vm, evidence):
-        """Owned cleanup: capture the console, stop, delete, release."""
+        """Owned cleanup: capture the console, stop, delete, release. A VM that
+        cannot be removed stays registered, so it is found again."""
         notes = []
         if self.reg.get(vm) is None:
             return notes
-        if not self.reg.get(vm)["vm_id"]:
-            # Claimed, but the run failed before recording the VM's identity:
-            # it may or may not exist. Delete by the claimed name; only an
-            # answered delete releases the claim.
-            try:
-                self.prl.delete(vm)
-            except parallels.ParallelsError as err:
-                notes.append(f"{vm} may exist without a recorded identity; its claim stays: {err}")
-                return notes
-        else:
-            try:
-                # Parallels can only capture a running display.
-                running = self.prl.info(vm)["state"] != "stopped"
-                if running:
-                    self.prl.capture(vm, evidence)
-            except parallels.ParallelsError as err:
-                running = True
-                notes.append(f"console capture failed: {err}")
-            try:
-                if running:
-                    self.prl.stop(vm, kill=True)
-                self.prl.delete(vm)
-            except parallels.ParallelsError as err:
-                # Still registered: the VM is owned and findable for cleanup.
-                notes.append(f"cleanup of {vm} failed, it stays registered: {err}")
-                return notes
+        try:
+            state = self.tart.vms().get(vm)
+            if state == "running":
+                try:
+                    self.tart.capture(vm, evidence)
+                except tart.TartError as err:
+                    notes.append(f"console capture failed: {err}")
+                self.tart.stop(vm)
+            if state is not None:  # else the run failed between the claim and the clone
+                self.tart.delete(vm)
+        except tart.TartError as err:
+            notes.append(f"cleanup of {vm} failed, it stays registered: {err}")
+            return notes
         self.reg.release(vm)
         return notes
 
@@ -287,33 +277,28 @@ class Lab:
                 subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"busybee-lab-{key}",
                                 "-f", str(cdir / key)], check=True)
             self.reg.claim(vm, "candidate", name, run_id, expires)
-            workers = self.state / "workers"
-            workers.mkdir(parents=True, exist_ok=True)
-            self.prl.create(vm, workers, DISK_MIB)
-            info = self.prl.info(vm)
-            self.reg.bind(vm, info["vm_id"])
+            self.tart.create_linux(vm, DISK_GB)
             budget = self.config["budget"]
-            self.prl.configure(vm, budget["cpus"], budget["memory_mib"], iso)
-            self.prl.start(vm)
+            self.tart.allocate(vm, budget["cpus"], budget["memory_mib"])
+            self.tart.start(vm, installer=iso)
 
-            ip = guest.wait_for_lease(info["mac"], self._until(INSTALLER_BOOT_S))
+            ip = self.lease(vm, self._until(INSTALLER_BOOT_S))
             live = guest.Guest(ip, cdir / "access", cdir / "installer_known_hosts", accept_new=True)
             self._authorize_installer(vm, live, (cdir / "access.pub").read_text().strip())
             self._install(live, cdir, pin)
-            self._shutdown(vm)
-            self.prl.boot_from_disk(vm)
-            self.prl.start(vm)
+            self._halt(vm, live)
+            self.tart.start(vm)
 
-            (cdir / "known_hosts").write_text(f"{ip} {' '.join((cdir / 'host.pub').read_text().split()[:2])}\n")
-            installed = guest.Guest(ip, cdir / "access", cdir / "known_hosts")
+            ip = self.lease(vm, self._until(self.config["deadlines"]["command"]))
+            installed = self._access(ip, cdir, cdir / "known_hosts")
             installed.wait(self._until(self.config["deadlines"]["command"]))
             tools = self._warm_and_clean(installed)
             problems = task_state_problems(self._facts(installed), (cdir / "access.pub").read_text())
             if problems:
                 raise RuntimeError("baseline would carry task state: " + "; ".join(problems))
             guest_arch = installed.run("uname -m", self._bound("command"))[1].strip()
-            self._shutdown(vm)
-            snapshot = self.prl.snapshot(vm, f"baseline {run_id}")
+            self._halt(vm, installed)
+            image_id = self.tart.fingerprint(vm)
         except Exception as err:  # every failure ends in owned cleanup and a recorded result
             notes = self._dispose(vm, cdir / "failure-console.png")
             record.update(status="failed", reason=str(err), cleanup=notes)
@@ -324,19 +309,18 @@ class Lab:
                 *(contracts.finding("cleanup_incomplete", n) for n in notes)], {"candidate": run_id})
 
         revision, hashes = self._provenance(pin)
-        parallels_version = self.prl.query(["--version"]).split()[2]
         record.update(status="built", manifest={
             "schema": contracts.TEMPLATE_SCHEMA, "name": name, "candidate": run_id, "os": "linux",
-            "arch": guest_arch, "vm_id": info["vm_id"], "snapshot_id": snapshot,
+            "arch": guest_arch, "image": vm, "image_id": image_id,
             "provisioning_revision": revision, "lock_hashes": hashes, "tools": tools,
-            "parallels_version": parallels_version, "clone_modes": [], "validated_at": None})
+            "tart_version": self.tart.version(), "validated_at": None})
         _write_json(cdir / "candidate.json", record)
         return contracts.result("template build", "success", f"candidate {run_id} built; validate it next",
-                                data={"candidate": run_id, "vm": vm, "snapshot_id": snapshot,
+                                data={"candidate": run_id, "vm": vm, "image_id": image_id,
                                       "provenance": {"revision": revision, "lock_hashes": hashes, "tools": tools}})
 
     def _authorize_installer(self, vm, live, public_key):
-        # The stock installer has no key and no guest tools: type one command
+        # The stock installer has no key and no guest agent: type one command
         # on its auto-login console to authorize the run's access key.
         command = f"\nsudo sh -c 'mkdir -p -m 700 /root/.ssh && echo \"{public_key}\" > /root/.ssh/authorized_keys'\n"
         # sshd opens shortly before the auto-login prompt; keys typed earlier
@@ -345,7 +329,7 @@ class Lab:
         last = None
         for _ in range(TYPE_RETRIES):
             time.sleep(min(15, self._remaining()))
-            self.prl.type_text(vm, command)
+            self.tart.type_text(vm, command)
             try:
                 live.wait(self._until(30))
                 return
@@ -389,7 +373,6 @@ class Lab:
             return contracts.result("template validate", "environment_failure", "candidate was not built", [
                 contracts.finding("candidate_not_built", f"candidate {run_id} is {record['status']}")])
         manifest = record["manifest"]
-        strategy = contracts.clone_strategy(self.config, name)
         val_id = contracts.new_run_id()
         vm = f"{registry.PREFIX}val-{name}-{val_id}"
         vdir = cdir / "validations" / val_id
@@ -399,10 +382,11 @@ class Lab:
         timed_out = False
         try:
             self.reg.claim(vm, "validation", name, val_id, expires)
-            self._clone(record["vm"], vm, manifest["snapshot_id"], strategy)
-            info = self.prl.info(vm)
-            self.reg.bind(vm, info["vm_id"])
-            self._run_checks(vm, info, cdir, vdir, checks)
+            self.unmodified(manifest)
+            self.tart.clone(manifest["image"], vm)
+            allocation = self.config["worker"]
+            self.tart.allocate(vm, allocation["cpus"], allocation["memory_mib"])
+            self._run_checks(vm, manifest["image"], cdir, vdir, checks)
         except Exception as err:  # recorded against the check that was running
             timed_out = isinstance(err, DeadlineExceeded)
             pending = next(c for c in self.CAPABILITIES if checks.get(c, {}).get("status") != "pass")
@@ -415,13 +399,13 @@ class Lab:
         reasons = ineligibility(checks, self.CAPABILITIES)
         if notes:
             reasons += [f"cleanup: {n}" for n in notes]
-        report = {"validation": val_id, "clone_strategy": strategy, "checks": checks, "ineligible": reasons}
+        report = {"validation": val_id, "checks": checks, "ineligible": reasons}
         _write_json(vdir / "validation.json", report)
         if reasons:
             record["status"] = "rejected"
         else:
             record["status"] = "validated"
-            manifest.update(clone_modes=[strategy], validated_at=_now().strftime(contracts.TIMESTAMP))
+            manifest.update(validated_at=_now().strftime(contracts.TIMESTAMP))
         _write_json(cdir / "candidate.json", record)
         if reasons:
             status = "timeout" if timed_out else "environment_failure"
@@ -432,14 +416,11 @@ class Lab:
 
     # Hooks the guest OS decides
 
-    def _clone(self, source, vm, snapshot_id, strategy):
-        if strategy == "full":
-            # A full clone copies the VM's current state: make that the baseline's.
-            self.prl.snapshot_switch(source, snapshot_id)
-        self.prl.clone(source, vm, snapshot_id, self.state / "workers", strategy == "linked")
-
-    def _boot(self, vm):
-        self.prl.start(vm)
+    def unmodified(self, manifest):
+        """A baseline is only cloned while it is the VM that was built: starting
+        or reconfiguring it would change what every worker begins with."""
+        if self.tart.fingerprint(manifest["image"]) != manifest["image_id"]:
+            raise BaselineModified(f"baseline {manifest['image']} changed since it was built; build a new one")
 
     def _access(self, ip, cdir, known_hosts):
         """Command access with the candidate's key, pinned to its host key."""
@@ -453,24 +434,29 @@ class Lab:
     def _identity(self, g):
         return {"nixos": g.run("nixos-version", self._bound("command"))[1].strip()}
 
-    def _halt(self, vm, g):
-        self._shutdown(vm)
+    SHUTDOWN = "systemctl poweroff"
 
-    def _run_checks(self, vm, info, cdir, vdir, checks):
+    def _halt(self, vm, g):
+        """A clean shutdown, asked for inside the guest: Tart itself only ends
+        the VM's process. The connection drops as the guest goes down, so the
+        command's status is no answer."""
+        g.run(self.SHUTDOWN, self._bound("command"), check=False)
+        self._wait_state(vm, "stopped", self.config["deadlines"]["command"])
+
+    def _run_checks(self, vm, image, cdir, vdir, checks):
         def passed(name, **detail):
             checks[name] = {"status": "pass", **detail}
 
-        present = sorted(set(info["devices"]) & set(HOST_DEVICES))
-        if present:
-            checks["host_isolation"] = {"status": "fail", "reason": f"clone has host devices: {', '.join(present)}"}
-            raise RuntimeError("clone has host devices")
-        passed("host_isolation")
-
-        self._boot(vm)
-        ip = self.lease(info["mac"], self._until(self.config["deadlines"]["command"]))
+        self.tart.start(vm)
+        ip = self.lease(vm, self._until(self.config["deadlines"]["command"]))
         g = self._access(ip, cdir, vdir / "known_hosts")
         g.wait(self._until(self.config["deadlines"]["command"]))
         passed("boot", ip_assigned=True)
+        present = g.run(self.HOST_DEVICES, self._bound("command"))[1].split()
+        if present:
+            checks["host_isolation"] = {"status": "fail", "reason": f"the guest sees {', '.join(present)}"}
+            raise RuntimeError("the guest has host devices")
+        passed("host_isolation")
         self._prerequisites(g, passed)
 
         passed("command_access", **self._identity(g))
@@ -489,7 +475,7 @@ class Lab:
         passed("terminal_transport", tty=lines[0], size=" ".join(lines[1:3]))
 
         shot = vdir / "console.png"
-        self.prl.capture(vm, shot)
+        self.tart.capture(vm, shot)
         data = shot.read_bytes() if shot.is_file() else b""
         if not data.startswith(b"\x89PNG") or len(data) < 1024:
             checks["console_capture"] = {"status": "unsupported", "reason": "capture produced no usable PNG"}
@@ -505,14 +491,14 @@ class Lab:
         self._halt(vm, g)
         passed("shutdown")
 
-        reset = self.prl.snapshot(vm, "validation reset point")
-        self._boot(vm)
+        self.tart.start(vm)
         g.wait(self._until(self.config["deadlines"]["command"]))
-        g.run("touch reset-marker", self._bound("command"))
+        g.run("touch reset-marker && sync", self._bound("command"))
         self._halt(vm, g)
-        self.prl.snapshot_switch(vm, reset)
-        self._boot(vm)
+        allocation = self.config["worker"]
+        self.tart.restore(vm, image, allocation["cpus"], allocation["memory_mib"])
+        self.tart.start(vm)
         g.wait(self._until(self.config["deadlines"]["command"]))
         if g.run("test -e reset-marker", self._bound("command"), check=False)[0] == 0:
-            raise RuntimeError("a file written after the snapshot survived the reset")
-        passed("snapshot_reset", snapshot_id=reset)
+            raise RuntimeError("a file written after the clone survived the reset")
+        passed("clean_reset")

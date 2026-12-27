@@ -1,5 +1,12 @@
 {
   "arch": "arm64",
+  "image": "ghcr.io/cirruslabs/macos-tahoe-vanilla@sha256:eeec54bfe1f076e27786c5d92b89187a05b1d109b5071eb2dcdf02d596e34640",
+  "user": "admin",
+  "password": "admin",
   "command_line_tools": "Command Line Tools for Xcode 26.6-26.6",
-  "hostname": "busybee-lab-macos"
+  "hostname": "busybee-lab-macos",
+  "nix": {
+    "url": "https://github.com/NixOS/nix-installer/releases/download/2.35.4/nix-installer-aarch64-darwin",
+    "sha256": "42cb8b257ace0bce5a5ee0d5bc36af47a6887004c00e8801940112c6e37beca3"
+  }
 }

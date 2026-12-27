@@ -13,7 +13,7 @@ Each handle is `runs/<run>/terminal/<NNNN>/`: `handle.json` (the controller's
 record), and from the guest `state.json`, `recording/{output,input,timing}`
 and `captures/NNNN.json`, beside which the host writes `NNNN.cells.json` and
 the rendered `NNNN.png`. Rendered terminal images live only under `terminal/`;
-Parallels screenshots of the VM's display stay under `console/`.
+Screenshots of the VM's display stay under `console/`.
 """
 from datetime import datetime, timezone
 import json

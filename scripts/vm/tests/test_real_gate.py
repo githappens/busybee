@@ -1,18 +1,19 @@
 """The evidence gate on real workers: opt in with BUSYBEE_VM_LAB=1.
 
 The pilot is #69 (cold-start umask), whose regression scenario
-`umask-startup` names it. Its fix belongs to #69's own PR and has not landed,
-so the replay judges origin/main as both the base and an unfixed candidate:
-the red run must show the failure on Linux and macOS, and the gate must
+`umask-startup` names it. Its fix has landed, so the replay judges the
+scenario's affected revision as both the base and an unfixed candidate: the
+red run must show the failure on Linux and macOS, and the gate must
 refuse the candidate because the regression still fails, keeping every
 matrix and run behind its verdict. Every worker it uses is destroyed and the
-macOS slot released. CI has no Parallels and skips.
+macOS slot released. CI has no lab VMs and skips.
 """
 from pathlib import Path
 import json
 import os
 import subprocess
 import sys
+import tomllib
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
@@ -23,6 +24,7 @@ VMCTL = REPO / "scripts" / "vm" / "vmctl.py"
 STATE = ROOT / "build" / "vm"
 REAL = os.environ.get("BUSYBEE_VM_LAB") == "1"
 PILOT = 69
+AFFECTED = tomllib.loads((REPO / "tests" / "scenarios" / "umask-startup.toml").read_text())["affected_revision"]
 
 
 def vmctl(*args):
@@ -34,17 +36,14 @@ def vmctl(*args):
 def active():
     """Runs holding a worker or the macOS slot."""
     vms = json.loads((STATE / "registry.json").read_text())["vms"].values()
-    return {e["run_id"] if e["role"] == "worker" else e["holder"] for e in vms
-            if e["role"] == "worker" or e["role"] == "slot" and e.get("holder")}
+    return {e["run_id"] for e in vms if e["role"] == "worker"}
 
 
-@unittest.skipUnless(REAL, "needs Parallels and a local config; set BUSYBEE_VM_LAB=1")
+@unittest.skipUnless(REAL, "needs Tart and a local config; set BUSYBEE_VM_LAB=1")
 class RealGateTests(unittest.TestCase):
     def test_pilot_replays_red_base_and_unfixed_candidate(self):
         self.assertEqual(active(), set(), "a worker or the macOS slot is held; release it first")
-        main = subprocess.run(["git", "-C", str(REPO), "rev-parse", "origin/main"], capture_output=True, text=True,
-                              check=True).stdout.strip()
-        result = vmctl("gate", "--issue", str(PILOT), "--revision", main, "--base", main)
+        result = vmctl("gate", "--issue", str(PILOT), "--revision", AFFECTED, "--base", AFFECTED)
         self.assertEqual(result["operation"], "gate", result)
         record = json.loads((STATE / result["data"]["gate"]).read_text())
         # The unfixed candidate is refused for the regression, not for the environment.
@@ -59,7 +58,7 @@ class RealGateTests(unittest.TestCase):
         # The evidence behind the verdict is kept, bound to this controller, and public.
         for side in ("candidate", "base"):
             matrix = json.loads((STATE / record[side]["matrix"]).read_text())
-            self.assertEqual((matrix["role"], matrix["source"]["revision"]), (side, main))
+            self.assertEqual((matrix["role"], matrix["source"]["revision"]), (side, AFFECTED))
             self.assertEqual(matrix["controller"]["head"], record["controller"]["head"])
             for platform, entry in matrix["platforms"].items():
                 self.assertTrue((STATE / entry["evidence"]).is_dir(), (side, platform))
@@ -73,7 +72,7 @@ class RealGateTests(unittest.TestCase):
         self.assertEqual(active(), set())
         # Asked again: the base is reused; the refused candidate is verified
         # again, so a flaky check cannot stick to it, and is refused again.
-        again = vmctl("gate", "--issue", str(PILOT), "--revision", main, "--base", main)
+        again = vmctl("gate", "--issue", str(PILOT), "--revision", AFFECTED, "--base", AFFECTED)
         record = json.loads((STATE / again["data"]["gate"]).read_text())
         self.assertEqual((record["candidate"]["reused"], record["base"]["reused"]), (False, True))
         self.assertEqual(record["verdict"], "failed", record["findings"])

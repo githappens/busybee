@@ -1,13 +1,15 @@
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import contracts
-import guest
-import parallels
+import tart
+from test_tart import FakeTart, VERSION
 import registry
 import template
 
@@ -19,28 +21,19 @@ class State:
         self.root = Path(tmp.name)
 
 
-class RecordingRunner:
-    def __init__(self):
-        self.calls = []
-
-    def __call__(self, argv, timeout=None, stdin=None):
-        self.calls.append((list(argv), stdin))
-        return ""
-
-
 class OwnershipTests(unittest.TestCase):
     def setUp(self):
         self.state = State(self).root
-        self.runner = RecordingRunner()
-        self.prl = parallels.Parallels("prlctl", "prlsrvctl", self.runner, owned=registry.Registry(self.state))
+        self.fake = FakeTart(self.state, registry.Registry(self.state))
+        self.tart = self.fake.adapter
 
     def test_mutations_refuse_a_vm_the_controller_does_not_own(self):
-        for call in (lambda: self.prl.start("unrelated-vm"), lambda: self.prl.delete("busybee-lab-x"),
-                     lambda: self.prl.stop("someone-else", kill=True),
-                     lambda: self.prl.create("busybee-lab-unclaimed", self.state, template.DISK_MIB)):
-            with self.assertRaises(parallels.ParallelsError):
+        for call in (lambda: self.tart.start("unrelated-vm"), lambda: self.tart.delete("busybee-lab-x"),
+                     lambda: self.tart.stop("someone-else"),
+                     lambda: self.tart.create_linux("busybee-lab-unclaimed", template.DISK_GB)):
+            with self.assertRaises(tart.TartError):
                 call()
-        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.fake.calls, [])
 
     def test_a_claim_must_carry_the_lab_prefix(self):
         reg = registry.Registry(self.state)
@@ -50,102 +43,102 @@ class OwnershipTests(unittest.TestCase):
     def test_claimed_vms_can_be_operated(self):
         reg = registry.Registry(self.state)
         reg.claim("busybee-lab-tpl-linux-x", "candidate", "linux", contracts.new_run_id(), "2026-10-01T00:00:00Z")
-        self.prl.create("busybee-lab-tpl-linux-x", self.state, template.DISK_MIB)
-        self.prl.start("busybee-lab-tpl-linux-x")
-        self.assertEqual([c[0][1] for c in self.runner.calls], ["create", "set", "start"])
+        self.tart.create_linux("busybee-lab-tpl-linux-x", template.DISK_GB)
+        self.tart.start("busybee-lab-tpl-linux-x")
+        self.assertEqual([c[0] for c in self.fake.calls], ["create", "run"])
 
     def test_an_installed_candidate_loses_its_host_devices(self):
         reg = registry.Registry(self.state)
         reg.claim("busybee-lab-tpl-linux-x", "candidate", "linux", contracts.new_run_id(), "2026-10-01T00:00:00Z")
-        self.prl.configure("busybee-lab-tpl-linux-x", 2, 4096, "/iso")
-        self.prl.boot_from_disk("busybee-lab-tpl-linux-x")
-        removed = [argv[argv.index("--device-del") + 1] for argv, _ in self.runner.calls if "--device-del" in argv]
-        self.assertEqual(sorted(removed), sorted(template.HOST_DEVICES))
+        vm = "busybee-lab-tpl-linux-x"
+        self.tart.create_linux(vm, template.DISK_GB)
+        self.tart.start(vm, "installer.iso")
+        self.tart.stop(vm)
+        self.tart.start(vm)
+        self.assertEqual(self.fake.calls[-1], ["run", vm, "--no-graphics", "--vnc-experimental",
+                                               "--no-audio", "--no-clipboard", "--no-usb-accessories"])
 
     def test_a_candidate_gets_an_explicitly_sized_disk(self):
         reg = registry.Registry(self.state)
         reg.claim("busybee-lab-tpl-linux-x", "candidate", "linux", contracts.new_run_id(), "2026-10-01T00:00:00Z")
-        self.prl.create("busybee-lab-tpl-linux-x", self.state, template.DISK_MIB)
-        create, add = (argv for argv, _ in self.runner.calls)
-        self.assertIn("--no-hdd", create)
-        self.assertEqual(add[add.index("--device-add") + 1:], ["hdd", "--type", "expand", "--size", "16384"])
+        self.tart.create_linux("busybee-lab-tpl-linux-x", template.DISK_GB)
+        self.assertEqual(self.fake.calls, [["create", "--linux", "--disk-size", "16", "busybee-lab-tpl-linux-x"]])
 
     def test_the_registry_survives_a_new_controller(self):
         run_id = contracts.new_run_id()
         registry.Registry(self.state).claim("busybee-lab-a", "candidate", "linux", run_id, "2026-10-01T00:00:00Z")
-        registry.Registry(self.state).bind("busybee-lab-a", "{11111111-2222-3333-4444-555555555555}")
         again = registry.Registry(self.state)
-        self.assertEqual(again.get("busybee-lab-a")["vm_id"], "{11111111-2222-3333-4444-555555555555}")
+        self.assertEqual(again.get("busybee-lab-a")["run_id"], run_id)
         with self.assertRaises(ValueError):
             again.claim("busybee-lab-a", "candidate", "linux", run_id, "2026-10-01T00:00:00Z")
         again.release("busybee-lab-a")
         self.assertIsNone(registry.Registry(self.state).get("busybee-lab-a"))
 
+    def test_racing_controllers_lose_no_claim(self):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import registry; r = registry.Registry(sys.argv[2])\n"
+                  "for i in range(40): r.claim(f'busybee-lab-{sys.argv[3]}-{i}', 'worker', 'linux', 'r', None)")
+        here = str(Path(registry.__file__).parent)
+        racing = [subprocess.Popen([sys.executable, "-c", script, here, str(self.state), n]) for n in "abc"]
+        self.assertEqual([p.wait() for p in racing], [0, 0, 0])
+        self.assertEqual(len(registry.Registry(self.state).entries()), 120)
 
-class FailingPrl:
-    """Records VM-changing calls; `delete` fails when told to."""
-
-    def __init__(self, delete_fails=False):
-        self.calls, self.delete_fails = [], delete_fails
-
-    def delete(self, name):
-        self.calls.append(("delete", name))
-        if self.delete_fails:
-            raise parallels.ParallelsError("prlctl delete exited 255")
-
-    def info(self, name):
-        return {"state": "stopped"}
+    def test_an_operation_s_vm_is_in_use_until_its_controller_ends(self):
+        script = ("import sys, time; sys.path.insert(0, sys.argv[1]); import registry\n"
+                  "registry.Registry(sys.argv[2]).claim('busybee-lab-a', 'validation', 'linux', 'r', None)\n"
+                  "r = registry.Registry(sys.argv[2]); r.claim('busybee-lab-b', 'candidate', 'linux', 'r', None)\n"
+                  "print('claimed', flush=True); time.sleep(60)")
+        child = subprocess.Popen([sys.executable, "-c", script, str(Path(registry.__file__).parent), str(self.state)],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline(), "claimed\n")
+        reg = registry.Registry(self.state)
+        self.assertTrue(reg.in_use("busybee-lab-b"))
+        child.kill()
+        child.wait()
+        self.assertFalse(reg.in_use("busybee-lab-b"))
 
 
 class CleanupTests(unittest.TestCase):
-    """A run can fail after Parallels created a VM but before its identity was
-    recorded; the claim must not be dropped while that VM may still exist."""
-
     def setUp(self):
         self.state = State(self).root
         self.reg = registry.Registry(self.state)
-        self.reg.claim("busybee-lab-tpl-linux-x", "candidate", "linux", contracts.new_run_id(),
-                       "2026-10-01T00:00:00Z")
+        self.vm = "busybee-lab-tpl-linux-x"
+        self.reg.claim(self.vm, "candidate", "linux", contracts.new_run_id(), "2026-10-01T00:00:00Z")
+        self.fake = FakeTart(self.state, self.reg)
+        self.fake.add(self.vm)
+        self.lab = template.Lab(self.state, {"state_dir": "build/vm"}, self.fake.adapter, self.reg)
 
-    def lab(self, prl):
-        config = {"state_dir": "build/vm", "deadlines": {"command": 60, "scenario": 60, "run": 60, "cleanup": 60}}
-        return template.Lab(self.state, config, prl, self.reg)
-
-    def test_an_unbound_vm_is_deleted_before_its_claim_is_released(self):
-        prl = FailingPrl()
-        self.assertEqual(self.lab(prl)._dispose("busybee-lab-tpl-linux-x", self.state / "console.png"), [])
-        self.assertEqual(prl.calls, [("delete", "busybee-lab-tpl-linux-x")])
-        self.assertIsNone(self.reg.get("busybee-lab-tpl-linux-x"))
+    def test_a_vm_is_deleted_before_its_claim_is_released(self):
+        self.assertEqual(self.lab._dispose(self.vm, self.state / "console.png"), [])
+        self.assertEqual(self.fake.mutations(self.vm), [["delete", self.vm]])
+        self.assertIsNone(self.reg.get(self.vm))
 
     def test_an_unanswered_delete_keeps_the_claim(self):
-        notes = self.lab(FailingPrl(delete_fails=True))._dispose("busybee-lab-tpl-linux-x",
-                                                                 self.state / "console.png")
+        with mock.patch.object(self.lab.tart, "delete", side_effect=tart.TartError("delete failed")):
+            notes = self.lab._dispose(self.vm, self.state / "console.png")
         self.assertTrue(notes)
-        self.assertIsNotNone(self.reg.get("busybee-lab-tpl-linux-x"))
+        self.assertIsNotNone(self.reg.get(self.vm))
 
+    def test_linux_shutdown_runs_inside_the_guest(self):
+        self.lab.config["deadlines"] = {"command": 10, "run": 60}
+        self.lab._start()
+        self.lab.tart.start(self.vm)
+        guest = mock.Mock()
 
-class ConsoleTests(unittest.TestCase):
-    def test_text_becomes_set1_scancodes_with_shift(self):
-        events = parallels.key_events("aB!\n")
-        presses = [(e["scancode"], e["event"]) for e in events]
-        self.assertEqual(presses, [(30, "press"), (30, "release"),
-                                   (42, "press"), (48, "press"), (48, "release"), (42, "release"),
-                                   (42, "press"), (2, "press"), (2, "release"), (42, "release"),
-                                   (28, "press"), (28, "release")])
+        def shutdown(command, timeout, check):
+            self.assertEqual(command, "systemctl poweroff")
+            self.assertFalse(check)
+            self.fake.vms[self.vm]["state"] = "stopped"
 
-    def test_an_untypable_character_is_refused(self):
-        with self.assertRaises(ValueError):
-            parallels.key_events("é")
+        guest.run.side_effect = shutdown
+        self.lab._halt(self.vm, guest)
+        guest.run.assert_called_once()
+        self.assertEqual([c[0] for c in self.fake.mutations(self.vm)], ["run"])
 
-
-class LeaseTests(unittest.TestCase):
-    def test_the_lease_for_a_mac_is_found(self):
-        text = ('10.211.55.7="1000000000,1800,001c42000001,01001c42000001"\n'
-                '10.211.55.19="1000000500,1800,001c42000002,01001c42000002"\n'
-                '10.211.55.20="1000000100,1800,001c42000002,01001c42000002"\n')
-        # The newest lease for the MAC wins, whatever its line order.
-        self.assertEqual(guest.lease_ip(text, "00:1C:42:00:00:02"), "10.211.55.19")
-        self.assertIsNone(guest.lease_ip(text, "001c42000003"))
+    def test_a_claim_without_a_vm_can_be_released(self):
+        self.lab.tart.delete(self.vm)
+        self.assertEqual(self.lab._dispose(self.vm, self.state / "console.png"), [])
+        self.assertFalse(self.reg.owns(self.vm))
 
 
 CLEAN = {"processes": [], "sockets": [], "paths": [], "authorized_keys": ["ssh-ed25519 AAAA bootstrap"]}
@@ -167,10 +160,10 @@ class TaskStateTests(unittest.TestCase):
 def candidate(state, run_id, status="built"):
     record = {"run_id": run_id, "status": status, "vm": f"busybee-lab-tpl-linux-{run_id}",
               "manifest": {"schema": contracts.TEMPLATE_SCHEMA, "name": "linux", "candidate": run_id, "os": "linux",
-                           "arch": "aarch64", "vm_id": "{11111111-2222-3333-4444-555555555555}",
-                           "snapshot_id": "{66666666-7777-8888-9999-000000000000}",
+                           "arch": "aarch64", "image": f"busybee-lab-tpl-linux-{run_id}",
+                           "image_id": "sha256:" + "0" * 64,
                            "provisioning_revision": "0" * 40, "lock_hashes": {}, "tools": {},
-                           "parallels_version": "27.0.1", "clone_modes": ["linked"],
+                           "tart_version": VERSION,
                            "validated_at": "2026-10-01T00:00:00Z"}}
     path = template.candidate_dir(state, "linux", run_id) / "candidate.json"
     path.parent.mkdir(parents=True)
@@ -212,10 +205,10 @@ class EligibilityTests(unittest.TestCase):
         checks = {name: {"status": "pass"} for name in template.CAPABILITIES}
         self.assertEqual(template.ineligibility(checks), [])
         checks["console_capture"] = {"status": "unsupported", "reason": "capture returned no image"}
-        checks["snapshot_reset"] = {"status": "fail", "reason": "marker survived the reset"}
+        checks["clean_reset"] = {"status": "fail", "reason": "marker survived the reset"}
         del checks["file_roundtrip"]
         reasons = "\n".join(template.ineligibility(checks))
-        for needle in ("console_capture", "capture returned no image", "snapshot_reset", "file_roundtrip"):
+        for needle in ("console_capture", "capture returned no image", "clean_reset", "file_roundtrip"):
             self.assertIn(needle, reasons)
 
 

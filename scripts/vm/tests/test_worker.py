@@ -14,73 +14,27 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import contracts
 import guest
 import lease
-import parallels
+import tart
+from test_tart import FakeTart, VERSION
 import registry
 import supervisor
 import template
+import verify
 import worker
 
 REPO = Path(__file__).resolve().parents[3]
-BASELINE_ID = "{11111111-2222-3333-4444-555555555555}"
-BASELINE_SNAPSHOT = "{66666666-7777-8888-9999-000000000000}"
 CANDIDATE = "r-20261001T000000Z-abcdef"
 BASELINE_VM = f"busybee-lab-tpl-linux-{CANDIDATE}"
-CONFIG = {"state_dir": "build/vm", "clone_strategy": "linked",
+CONFIG = {"state_dir": "build/vm",
           "deadlines": {"command": 60, "scenario": 120, "run": 600, "cleanup": 30},
           "budget": {"cpus": 4, "memory_mib": 8192, "storage_gib": 64},
           "worker": {"cpus": 4, "memory_mib": 8192, "storage_gib": 32, "artifact_mib": 64}}
-
-
-class Prlctl:
-    """Answers prlctl argv the way the real tool does, for the VMs it knows."""
-
-    def __init__(self):
-        self.vms = {BASELINE_VM: {"id": BASELINE_ID, "state": "stopped", "snapshots": [BASELINE_SNAPSHOT]}}
-        self.calls = []
-        self.devices = ["cdrom0", "hdd0", "net0"]
-        self.disk_mib = 32768
-
-    def __call__(self, argv, timeout=None, stdin=None):
-        command, name, rest = argv[1], argv[2], argv[3:]
-        if argv[1:] == ["list", "--all", "--json"]:
-            return json.dumps([{"uuid": vm["id"].strip("{}"), "status": vm["state"], "name": n}
-                               for n, vm in self.vms.items()])
-        self.calls.append([command, name, *rest])
-        vm = self.vms.get(name)
-        if command == "list" and vm is None:
-            raise parallels.ParallelsError(f"prlctl list exited 255: {name} could not be found")
-        if command == "clone":
-            self.vms[rest[rest.index("--name") + 1]] = {"id": "{" + str(uuid.uuid4()) + "}", "state": "stopped",
-                                                         "snapshots": []}
-        elif command == "list":
-            return json.dumps([{"ID": vm["id"].strip("{}"), "State": vm["state"],
-                                "Hardware": {d: {"mac": "001C42000001", "size": f"{self.disk_mib}Mb"}
-                                             for d in self.devices}}])
-        elif command == "start":
-            vm["state"] = "running"
-        elif command == "stop":
-            vm["state"] = "stopped"
-        elif command == "delete":
-            if vm is None:
-                raise parallels.ParallelsError(f"prlctl delete exited 255: {name} could not be found")
-            del self.vms[name]
-        elif command == "snapshot":
-            snap = "{" + str(uuid.uuid4()) + "}"
-            vm["snapshots"].append(snap)
-            return f"Creating the snapshot...\nThe snapshot with id {snap} has been successfully created.\n"
-        elif command == "snapshot-switch":
-            vm["switched_to"] = rest[rest.index("--id") + 1]
-        elif command == "capture":
-            Path(rest[rest.index("--file") + 1]).write_bytes(b"\x89PNG" + bytes(2048))
-        return ""
-
-    def mutations(self, name):
-        return [c for c in self.calls if c[1] == name and c[0] != "list"]
 
 
 def _find_pid_path(command):
@@ -144,6 +98,8 @@ class FakeGuest:
 
     def run(self, command, timeout, stdin=None, tty=False, check=True, raw=False):
         self.commands.append((command, stdin))
+        if command in ("systemctl poweroff", "sudo -n shutdown -h now"):
+            self.vm["state"] = "stopped"
         if self.fail_on is not None and self.fail_on in command:
             # As Guest.run does: a failure raises only when checked, else ssh's 255 comes back.
             if check:
@@ -219,14 +175,14 @@ class Lab:
         self.state = contracts.state_dir(CONFIG, self.repo)
         self.reg = registry.Registry(self.state)
         self.reg.claim(BASELINE_VM, "candidate", "linux", CANDIDATE, "2026-10-01T00:00:00Z")
-        self.reg.bind(BASELINE_VM, BASELINE_ID)
+        self.fake = FakeTart(self.state, self.reg)
+        self.tart = self.fake.adapter
+        self.fake.add(BASELINE_VM)
         template._write_json(template.manifest_path(self.state, "linux"), {
             "schema": contracts.TEMPLATE_SCHEMA, "name": "linux", "candidate": CANDIDATE, "os": "linux",
-            "arch": "aarch64", "vm_id": BASELINE_ID, "snapshot_id": BASELINE_SNAPSHOT,
-            "provisioning_revision": "0" * 40, "lock_hashes": {}, "tools": {}, "parallels_version": "27.0.1",
-            "clone_modes": ["linked"], "validated_at": "2026-10-01T00:00:00Z"})
-        self.prlctl = Prlctl()
-        self.prl = parallels.Parallels("prlctl", "prlsrvctl", self.prlctl, owned=self.reg)
+            "arch": "aarch64", "image": BASELINE_VM, "image_id": self.tart.fingerprint(BASELINE_VM),
+            "provisioning_revision": "0" * 40, "lock_hashes": {}, "tools": {}, "tart_version": VERSION,
+            "validated_at": "2026-10-01T00:00:00Z"})
         self.guest = FakeGuest()
         self.free_gib = 500
         self.now = time.time()  # the controller's clock, which tests move
@@ -235,6 +191,18 @@ class Lab:
         self.config = CONFIG
         self.wait_s = 0  # how long a create waits in line for a Linux worker
         self.slept = []  # called with the fake clock's time on every sleep
+
+    def promote_new_baseline(self):
+        path = template.manifest_path(self.state, "linux")
+        old = json.loads(path.read_text())
+        candidate = contracts.new_run_id()
+        vm = f"busybee-lab-tpl-linux-{candidate}"
+        self.reg.claim(vm, "candidate", "linux", candidate, "2026-10-02T00:00:00Z")
+        self.fake.add(vm)
+        retained = path.with_name("retained.json")
+        template._write_json(retained, [old])
+        template._write_json(path, {**old, "candidate": candidate, "image": vm, "image_id": self.tart.fingerprint(vm)})
+        return retained
 
     def clock(self):
         return self.now
@@ -261,9 +229,13 @@ class Lab:
         """The supervisor processes die; their ssh children live on."""
         self.supervisors = {}
 
+    def connect(self, record, deadline):
+        self.guest.vm = self.fake.vms[record["worker"]]
+        return self.guest
+
     def workers(self):
-        return worker.Workers(self.repo, self.config, self.prl, self.reg, lambda path: self.free_gib,
-                              connect=lambda record, info, deadline: self.guest, supervise=self.supervise,
+        return worker.Workers(self.repo, self.config, self.tart, self.reg, lambda path: self.free_gib,
+                              connect=self.connect, supervise=self.supervise,
                               clock=self.clock, sleep=self.sleep, slot_wait_s=self.wait_s)
 
     def create(self):
@@ -289,22 +261,24 @@ class CreateTests(unittest.TestCase):
         run_id = self.lab.create()
         vm = contracts.worker_name(run_id)
         entry = self.lab.reg.get(vm)
-        self.assertEqual((entry["role"], entry["parent"]), ("worker", BASELINE_ID))
+        self.assertEqual((entry["role"], entry["parent"]), ("worker", BASELINE_VM))
         record = json.loads((worker.run_dir(self.lab.state, run_id) / "worker.json").read_text())
         self.assertEqual(contracts.worker_errors(record), [])
-        self.assertEqual(record["vm_id"], entry["vm_id"])
-        self.assertEqual(record["snapshot_id"], BASELINE_SNAPSHOT)
-        self.assertIn(record["reset_snapshot_id"], self.lab.prlctl.vms[vm]["snapshots"])
-        clone = next(c for c in self.lab.prlctl.calls if c[0] == "clone")
-        self.assertEqual(clone[1], BASELINE_VM)
-        self.assertIn("--linked", clone)
-        self.assertEqual(clone[clone.index("--id") + 1], BASELINE_SNAPSHOT)
-        # Resources are allocated, and the clone is snapshotted, before it ever starts.
-        order = [c[0] for c in self.lab.prlctl.mutations(vm)]
-        self.assertLess(order.index("snapshot"), order.index("start"))
-        allocate = next(c for c in self.lab.prlctl.mutations(vm) if "--cpus" in c)
-        self.assertEqual((allocate[allocate.index("--cpus") + 1], allocate[allocate.index("--memsize") + 1]),
-                         ("4", "8192"))
+        self.assertEqual(record["worker"], vm)
+        self.assertEqual(record["image"], BASELINE_VM)
+        self.assertEqual(record["image_id"], self.lab.tart.fingerprint(BASELINE_VM))
+        changes = self.lab.fake.mutations(vm)
+        self.assertEqual(changes[:-1], [["clone", BASELINE_VM, vm], ["set", vm, "--random-mac"],
+                                       ["set", vm, "--cpu", "4", "--memory", "8192"]])
+        self.assertEqual(changes[-1][0], "run")
+
+    def test_modified_baseline_prevents_create(self):
+        self.lab.tart.start(BASELINE_VM)
+        self.lab.tart.stop(BASELINE_VM)
+        result = self.lab.workers().create("linux", self.lab.revision)
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertIn("baseline_modified", codes(result))
+        self.assertFalse(any(c[0] == "clone" for c in self.lab.fake.calls))
 
     def test_two_linux_workers_are_active_by_default(self):
         first, second = self.lab.create(), self.lab.create()
@@ -317,7 +291,7 @@ class CreateTests(unittest.TestCase):
         self.assertIn(first, message)
         self.assertIn(second, message)
         # Each worker has its own allocation, which fits the per-worker budget.
-        clones = [c for c in self.lab.prlctl.calls if c[0] == "set" and "--cpus" in c]
+        clones = [c for c in self.lab.fake.calls if c[0] == "set" and "--cpu" in c]
         self.assertEqual(len(clones), 2)
 
     def test_the_linux_cap_is_configured(self):
@@ -373,7 +347,7 @@ class CreateTests(unittest.TestCase):
         self.assertIn("worker_limit", codes(result))
         self.assertIn("1 waiter(s) ahead", result["findings"][0]["message"])
         self.assertIn("1 ahead", err.getvalue())
-        self.assertEqual([c for c in self.lab.prlctl.calls if c[0] == "clone"], [])
+        self.assertEqual([c for c in self.lab.fake.calls if c[0] == "clone"], [])
         line.leave(ticket)
         self.lab.create()
 
@@ -389,13 +363,13 @@ class CreateTests(unittest.TestCase):
         self.lab.free_gib = 10
         result = self.lab.workers().create("linux", self.lab.revision)
         self.assertIn("storage_exhausted", codes(result))
-        self.assertEqual([c for c in self.lab.prlctl.calls if c[0] != "list"], [])
+        self.assertEqual([c for c in self.lab.fake.calls if not tart.is_read_only(c)], [])
 
     def test_a_baseline_disk_larger_than_the_allocation_is_refused(self):
-        self.lab.prlctl.disk_mib = 65536
+        self.lab.fake.vms[BASELINE_VM]["Disk"] = 64
         result = self.lab.workers().create("linux", self.lab.revision)
         self.assertIn("storage_exhausted", codes(result))
-        self.assertEqual([c for c in self.lab.prlctl.calls if c[0] != "list"], [])
+        self.assertEqual([c for c in self.lab.fake.calls if not tart.is_read_only(c)], [])
 
     def test_second_admission_counts_the_first_workers_allocation(self):
         # Free storage covers exactly one worker's allocation.  After the first
@@ -418,8 +392,8 @@ class CreateTests(unittest.TestCase):
         run_id = contracts.new_run_id()
         vm = contracts.worker_name(run_id)
         # Simulate a worker that was claimed but whose create() never recorded it.
-        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_ID)
-        self.lab.prlctl.vms[vm] = {"id": "{" + str(uuid.uuid4()) + "}", "state": "stopped", "snapshots": []}
+        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_VM)
+        self.lab.fake.add(vm)
         self.lab.wait_s = 600
         started = self.lab.now
         result = self.lab.workers().create("linux", self.lab.revision)
@@ -434,26 +408,26 @@ class CreateTests(unittest.TestCase):
         result = self.lab.workers().create("linux", self.lab.revision)
         self.assertEqual(result["status"], "success", result)
 
-    def test_a_clone_with_host_devices_is_disposed(self):
-        self.lab.prlctl.devices.append("usb")
+    def test_a_clone_that_cannot_start_is_disposed(self):
+        self.lab.fake.start_error = "usb isolation failed"
         result = self.lab.workers().create("linux", self.lab.revision)
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("usb", result["findings"][0]["message"])
-        self.assertEqual(list(self.lab.prlctl.vms), [BASELINE_VM])
+        self.assertEqual(list(self.lab.fake.vms), [BASELINE_VM])
         self.assertEqual([n for n, e in self.lab.reg.entries().items() if e["role"] == "worker"], [])
 
     def test_an_interrupted_creation_stays_owned_and_can_be_destroyed(self):
         # The controller dies after claiming, before the clone is recorded.
         run_id = contracts.new_run_id()
         vm = contracts.worker_name(run_id)
-        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_ID)
-        self.lab.prlctl.vms[vm] = {"id": "{" + str(uuid.uuid4()) + "}", "state": "stopped", "snapshots": []}
+        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_VM)
+        self.lab.fake.add(vm)
         self.lab.config = linux_workers(1)
         blocked = self.lab.workers().create("linux", self.lab.revision)
         self.assertIn("worker_limit", codes(blocked))
         result = self.lab.workers().destroy(run_id)
         self.assertEqual(result["status"], "success", result)
-        self.assertNotIn(vm, self.lab.prlctl.vms)
+        self.assertNotIn(vm, self.lab.fake.vms)
         self.assertIsNone(self.lab.reg.get(vm))
 
     def test_a_creation_interrupted_during_transfer_can_be_destroyed(self):
@@ -470,7 +444,7 @@ class CreateTests(unittest.TestCase):
         result = self.lab.workers().destroy(run_id)
         self.assertEqual(result["status"], "success", result)
         self.assertEqual(self.lab.guest.commands, [])
-        self.assertEqual(list(self.lab.prlctl.vms), [BASELINE_VM])
+        self.assertEqual(list(self.lab.fake.vms), [BASELINE_VM])
 
     def test_an_unknown_revision_is_refused_before_anything_is_claimed(self):
         with self.assertRaises(worker.Refused) as caught:
@@ -575,7 +549,7 @@ class ExecTests(unittest.TestCase):
         self.assertEqual(result["status"], "timeout")
         self.assertIn("guest_unresponsive", codes(result))
         vm = contracts.worker_name(self.run_id)
-        self.assertEqual(self.lab.prlctl.vms[vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[vm]["state"], "stopped")
         self.assertIsNotNone(self.lab.reg.get(vm))
 
     def test_a_missing_exit_status_is_an_environment_failure(self):
@@ -613,15 +587,39 @@ class LifecycleTests(unittest.TestCase):
         self.run_id = self.lab.create()
         self.vm = contracts.worker_name(self.run_id)
 
+    def test_the_verification_sees_whether_a_baseline_is_usable(self):
+        self.lab.config = {**self.lab.config, "templates": {"linux": {}}}
+        ops = verify.WorkerOps(self.lab.workers())
+        self.assertEqual(ops.baseline("linux"), [])
+        self.lab.tart.allocate(BASELINE_VM, 2, 4096)
+        self.assertEqual([f["code"] for f in ops.baseline("linux")], ["baseline_modified"])
+
+    def test_modified_baseline_prevents_reset(self):
+        self.lab.tart.allocate(BASELINE_VM, 2, 4096)
+        result = self.lab.workers().reset(self.run_id)
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertIn("baseline_modified", codes(result))
+        self.assertNotIn(["delete", self.vm], self.lab.fake.calls)
+        # The refusal leaves the worker as it was, still usable.
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
+        self.assertEqual(self.lab.workers().exec(self.run_id, ["true"], "/", {}, 5)["status"], "success")
+
+    def test_a_clone_nobody_claims_is_reported(self):
+        self.lab.fake.add("busybee-lab-r-late")
+        found = self.lab.workers().status()["findings"]
+        self.assertEqual([f["code"] for f in found if "busybee-lab-r-late" in f["message"]], ["vm_unregistered"])
+
     def test_reset_restores_named_baseline(self):
         record = json.loads((worker.run_dir(self.lab.state, self.run_id) / "worker.json").read_text())
-        newer = self.lab.prl.snapshot(self.vm, "agent snapshot")
+        disk = self.lab.fake.path(self.vm) / "disk.img"
+        disk.write_bytes(b"agent changes")
+        self.lab.promote_new_baseline()
         result = self.lab.workers().reset(self.run_id)
         self.assertEqual(result["status"], "success", result)
-        switched = self.lab.prlctl.vms[self.vm]["switched_to"]
-        self.assertEqual(switched, record["reset_snapshot_id"])
-        self.assertNotEqual(switched, newer)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "running")
+        self.assertEqual(result["data"]["restored_image"], record["image"])
+        self.assertEqual(self.lab.fake.calls.count(["clone", record["image"], self.vm]), 2)
+        self.assertEqual(disk.read_bytes(), b"baseline")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
         # Collected before restoring, and the source is back afterwards.
         self.assertTrue(result["data"]["collected"]["artifacts"])
         self.assertEqual(sum("source.bundle" in c for c, _ in self.lab.guest.commands), 2)
@@ -652,7 +650,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_lifecycle_rejects_unowned_targets(self):
         w = self.lab.workers()
-        baseline_calls = self.lab.prlctl.mutations(BASELINE_VM)
+        baseline_calls = self.lab.fake.mutations(BASELINE_VM)
         targets = ("../registry", "busybee-lab-" + self.run_id, CANDIDATE, contracts.new_run_id(), "", "*")
         for target in targets:
             for call in (lambda: w.reset(target), lambda: w.destroy(target), lambda: w.signal(target, "TERM", "42"),
@@ -665,11 +663,11 @@ class LifecycleTests(unittest.TestCase):
                 w.signal(self.run_id, "TERM", pid)
         with self.assertRaises(worker.Refused):
             w.signal(self.run_id, "TERM; reboot", "42")
-        self.assertEqual(self.lab.prlctl.mutations(BASELINE_VM), baseline_calls)
+        self.assertEqual(self.lab.fake.mutations(BASELINE_VM), baseline_calls)
         self.assertFalse(any("kill" in c for c, _ in self.lab.guest.commands))
         # The adapter itself refuses an unclaimed VM, whatever the caller.
-        with self.assertRaises(parallels.ParallelsError):
-            self.lab.prl.snapshot_switch("busybee-lab-" + contracts.new_run_id(), BASELINE_SNAPSHOT)
+        with self.assertRaises(tart.TartError):
+            self.lab.tart.restore("busybee-lab-" + contracts.new_run_id(), BASELINE_VM, 2, 4096)
 
     def test_signal_reaches_a_process_in_the_worker(self):
         result = self.lab.workers().signal(self.run_id, "TERM", "4242")
@@ -685,7 +683,7 @@ class LifecycleTests(unittest.TestCase):
         result = self.lab.workers().console_capture(self.run_id)
         self.assertEqual(result["status"], "success", result)
         self.assertTrue((self.lab.state / result["data"]["path"]).read_bytes().startswith(b"\x89PNG"))
-        self.lab.prl.stop(self.vm, kill=True)
+        self.lab.tart.stop(self.vm)
         stopped = self.lab.workers().console_capture(self.run_id)
         self.assertEqual(stopped["status"], "environment_failure")
         self.assertIn("console_unavailable", codes(stopped))
@@ -695,8 +693,8 @@ class LifecycleTests(unittest.TestCase):
         result = self.lab.workers().destroy(self.run_id)
         self.assertEqual(result["status"], "incomplete_collection")
         self.assertIn("worktree.diff", " ".join(result["data"]["missing"]))
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
-        self.assertNotIn("delete", [c[0] for c in self.lab.prlctl.mutations(self.vm)])
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
+        self.assertNotIn("delete", [c[0] for c in self.lab.fake.mutations(self.vm)])
         self.assertIsNotNone(self.lab.reg.get(self.vm))
         self.assertEqual(self.lab.workers().reset(self.run_id)["status"], "incomplete_collection")
 
@@ -705,11 +703,11 @@ class LifecycleTests(unittest.TestCase):
         self.lab.guest.fail_on = None
         result = self.lab.workers().destroy(self.run_id)
         self.assertEqual(result["status"], "success", result)
-        self.assertNotIn(self.vm, self.lab.prlctl.vms)
+        self.assertNotIn(self.vm, self.lab.fake.vms)
         self.assertIsNone(self.lab.reg.get(self.vm))
         second = self.lab.create()
         self.assertEqual(self.lab.workers().destroy(second)["status"], "success")
-        self.assertEqual(list(self.lab.prlctl.vms), [BASELINE_VM])
+        self.assertEqual(list(self.lab.fake.vms), [BASELINE_VM])
 
     def test_collection_writes_a_durable_manifest(self):
         result = self.lab.workers().collect(self.run_id)
@@ -734,46 +732,38 @@ class LifecycleTests(unittest.TestCase):
 class PruneTests(unittest.TestCase):
     def setUp(self):
         self.lab = Lab(self)
-        # Promote a second baseline over the first, which becomes retained.
-        old = json.loads(template.manifest_path(self.lab.state, "linux").read_text())
-        new_vm = "busybee-lab-tpl-linux-r-20261002T000000Z-abcdef"
-        self.lab.reg.claim(new_vm, "candidate", "linux", "r-20261002T000000Z-abcdef", "2026-10-02T00:00:00Z")
-        self.lab.reg.bind(new_vm, "{22222222-2222-3333-4444-555555555555}")
-        self.retained = template.manifest_path(self.lab.state, "linux").parent / "retained.json"
-        template._write_json(self.retained, [old])
-        template._write_json(template.manifest_path(self.lab.state, "linux"),
-                             {**old, "vm_id": "{22222222-2222-3333-4444-555555555555}"})
+        self.retained = self.lab.promote_new_baseline()
 
     def test_retained_baseline_pruned_only_when_unreferenced(self):
         run_id = contracts.new_run_id()
         vm = contracts.worker_name(run_id)
-        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_ID)
-        kept = template.prune(self.lab.state, "linux", self.lab.prl, self.lab.reg)
+        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_VM)
+        kept = template.prune(self.lab.state, "linux", self.lab.tart, self.lab.reg)
         self.assertEqual(kept["status"], "success")
         self.assertIn("retained_in_use", codes(kept))
-        self.assertIn(BASELINE_VM, self.lab.prlctl.vms)
+        self.assertIn(BASELINE_VM, self.lab.fake.vms)
         self.assertEqual(len(json.loads(self.retained.read_text())), 1)
 
         self.lab.reg.release(vm)
-        pruned = template.prune(self.lab.state, "linux", self.lab.prl, self.lab.reg)
+        pruned = template.prune(self.lab.state, "linux", self.lab.tart, self.lab.reg)
         self.assertEqual(pruned["status"], "success", pruned)
-        self.assertNotIn(BASELINE_VM, self.lab.prlctl.vms)
+        self.assertNotIn(BASELINE_VM, self.lab.fake.vms)
         self.assertIsNone(self.lab.reg.get(BASELINE_VM))
         self.assertEqual(json.loads(self.retained.read_text()), [])
 
     def test_the_current_baseline_is_never_pruned(self):
         current = json.loads(template.manifest_path(self.lab.state, "linux").read_text())
         template._write_json(self.retained, [current])
-        result = template.prune(self.lab.state, "linux", self.lab.prl, self.lab.reg)
+        result = template.prune(self.lab.state, "linux", self.lab.tart, self.lab.reg)
         self.assertIn("retained_is_current", codes(result))
-        self.assertEqual([c for c in self.lab.prlctl.calls if c[0] == "delete"], [])
+        self.assertEqual([c for c in self.lab.fake.calls if c[0] == "delete"], [])
 
     def test_an_unowned_retained_baseline_is_reported_not_deleted(self):
         self.lab.reg.release(BASELINE_VM)
-        result = template.prune(self.lab.state, "linux", self.lab.prl, self.lab.reg)
+        result = template.prune(self.lab.state, "linux", self.lab.tart, self.lab.reg)
         self.assertEqual(result["status"], "environment_failure")
         self.assertIn("retained_not_owned", codes(result))
-        self.assertIn(BASELINE_VM, self.lab.prlctl.vms)
+        self.assertIn(BASELINE_VM, self.lab.fake.vms)
 
 
 def outcome(lab, run_id, name):
@@ -813,7 +803,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(any(c.startswith("p=$(cat") and f"{self.run_id}-{name}.pid" in c
                             for c, _ in self.lab.guest.commands))
         # The guest answered the kill, so the worker stays usable.
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "running")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
         self.lab.guest.hang = False
         self.assertEqual(self.lab.workers().exec(self.run_id, ["true"], "/", {}, 5)["status"], "success")
 
@@ -829,13 +819,13 @@ class WatchdogTests(unittest.TestCase):
         result = outcome(self.lab, self.run_id, handle["exec"])
         self.assertEqual(result["status"], "timeout")
         self.assertIn("guest_unresponsive", codes(result))
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         self.assertIsNotNone(self.lab.reg.get(self.vm))
         record = json.loads((worker.run_dir(self.lab.state, self.run_id) / "worker.json").read_text())
         self.assertEqual(record["status"], "stopped")
         # Bounded diagnostics: the console, and the evidence the host already had, without waiting on the guest.
         rdir = worker.run_dir(self.lab.state, self.run_id)
-        self.assertTrue(any(c[0] == "capture" for c in self.lab.prlctl.mutations(self.vm)))
+        self.assertTrue(any(rdir.glob("console/*.png")))
         manifest = json.loads(next(rdir.glob("collect/*/collected.json")).read_text())
         self.assertIn("exec/0001/stdout", " ".join(manifest["artifacts"]))
         self.assertIn("checkpoint", " ".join(manifest["artifacts"]))
@@ -843,6 +833,17 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("guest_unresponsive", [e["event"] for e in self.lab.workers().events(self.run_id)])
         # The supervisor has nothing left to watch.
         self.assertFalse(self.lab.supervisor(self.run_id).tick())
+
+    def test_a_guest_whose_vm_ended_by_itself_is_frozen_too(self):
+        self.lab.guest.hang = True
+        handle = self.lab.workers().exec(self.run_id, ["sleep", "600"], "/", {}, 30, detach=True)["data"]
+        self.lab.guest.fail_on = ""
+        self.lab.guest.procs[-1].end(255)
+        self.lab.fake.vms[self.vm]["state"] = "stopped"
+        self.lab.supervise(self.run_id)
+        self.assertIn("guest_unresponsive", codes(outcome(self.lab, self.run_id, handle["exec"])))
+        record = json.loads((worker.run_dir(self.lab.state, self.run_id) / "worker.json").read_text())
+        self.assertEqual(record["status"], "stopped")
 
     def test_a_hung_guest_that_cannot_be_killed_is_stopped(self):
         self.lab.guest.hang = True
@@ -852,7 +853,7 @@ class WatchdogTests(unittest.TestCase):
         self.lab.supervise(self.run_id)
         result = outcome(self.lab, self.run_id, handle["exec"])
         self.assertIn("guest_unresponsive", codes(result))
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
 
     def test_the_run_deadline_is_enforced_by_the_supervisor(self):
         self.lab.guest.hang = True
@@ -864,17 +865,17 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("run_deadline", codes(result))
         record = json.loads((worker.run_dir(self.lab.state, self.run_id) / "worker.json").read_text())
         self.assertEqual(record["status"], "expired")
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         events = [e["event"] for e in self.lab.workers().events(self.run_id)]
         self.assertEqual(events[-1], "expired")
         self.assertFalse(self.lab.supervisor(self.run_id).tick())
         with self.assertRaises(worker.Refused):
             self.lab.workers().exec(self.run_id, ["true"], "/", {}, 5)
         # Collected at expiry: destroy acknowledges that, and need not start the VM again.
-        starts = len([c for c in self.lab.prlctl.mutations(self.vm) if c[0] == "start"])
+        starts = len([c for c in self.lab.fake.mutations(self.vm) if c[0] == "run"])
         result = self.lab.workers().destroy(self.run_id)
         self.assertEqual(result["status"], "success", result)
-        self.assertEqual(len([c for c in self.lab.prlctl.calls if c[1] == self.vm and c[0] == "start"]), starts)
+        self.assertEqual(len([c for c in self.lab.fake.calls if c[1] == self.vm and c[0] == "run"]), starts)
 
     def test_an_exec_that_outgrows_its_artifact_budget_is_stopped(self):
         self.lab.guest.hang = True
@@ -920,14 +921,13 @@ class RecoveryTests(unittest.TestCase):
         self.lab = Lab(self)
         # A lab VM this controller did not create: it must never be touched.
         self.sentinel = "busybee-lab-sentinel"
-        self.lab.prlctl.vms[self.sentinel] = {"id": "{" + str(uuid.uuid4()) + "}", "state": "running",
-                                              "snapshots": []}
+        self.lab.fake.add(self.sentinel, state="running")
 
     def untouched(self):
-        self.assertEqual(self.lab.prlctl.mutations(self.sentinel), [])
+        self.assertEqual(self.lab.fake.mutations(self.sentinel), [])
         # The baseline is only ever cloned from.
-        self.assertEqual({c[0] for c in self.lab.prlctl.mutations(BASELINE_VM)} - {"clone"}, set())
-        self.assertEqual(self.lab.prlctl.vms[self.sentinel]["state"], "running")
+        self.assertEqual({c[0] for c in self.lab.fake.mutations(BASELINE_VM)} - {"clone"}, set())
+        self.assertEqual(self.lab.fake.vms[self.sentinel]["state"], "running")
 
     def test_restart_reconciles_owned_workers(self):
         w = self.lab.workers
@@ -935,7 +935,7 @@ class RecoveryTests(unittest.TestCase):
         run_id = contracts.new_run_id()
         vm = contracts.worker_name(run_id)
         (worker.run_dir(self.lab.state, run_id)).mkdir(parents=True)
-        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_ID)
+        self.lab.reg.claim(vm, "worker", "linux", run_id, "2026-10-01T00:00:00Z", parent=BASELINE_VM)
         status = w().status()
         self.assertEqual([(x["run_id"], x["status"], x["vm_state"]) for x in status["data"]["workers"]],
                          [(run_id, "claimed", "missing")])
@@ -995,13 +995,13 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertEqual(w().status()["data"]["workers"], [])
         self.assertEqual(sorted(self.lab.reg.entries()), [BASELINE_VM])
-        self.assertEqual(sorted(self.lab.prlctl.vms), sorted([BASELINE_VM, self.sentinel]))
+        self.assertEqual(sorted(self.lab.fake.vms), sorted([BASELINE_VM, self.sentinel]))
         self.untouched()
 
     def test_a_destroy_interrupted_after_the_delete_is_finished_by_its_retry(self):
         run_id = self.lab.create()
         vm = contracts.worker_name(run_id)
-        del self.lab.prlctl.vms[vm]  # deleted, but the process died before releasing the claim
+        self.lab.tart.delete(vm)  # deleted, but the process died before releasing the claim
         result = self.lab.workers().destroy(run_id)
         self.assertEqual(result["status"], "success", result)
         self.assertIsNone(self.lab.reg.get(vm))
@@ -1025,7 +1025,7 @@ class CollectionTests(unittest.TestCase):
         self.lab.guest.fail_on = "diff --cached"
         failed = self.lab.workers().destroy(self.run_id)
         self.assertEqual(failed["status"], "incomplete_collection")
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         self.assertIsNotNone(self.lab.reg.get(self.vm))
         first = json.loads(next(self.rdir.glob("collect/*/collected.json")).read_text())
         self.assertEqual(contracts.evidence_errors(first), [])
@@ -1042,7 +1042,7 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(list(self.rdir.glob("collect/*"))), 1)
         self.assertLessEqual(saved, set(result["data"]["acknowledged"]))
         self.assertEqual(sum("diff --cached" in c for c, _ in self.lab.guest.commands), 1)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         # Once complete, a further retry fetches nothing and changes nothing.
         self.lab.guest.commands.clear()
         again = self.lab.workers().collect(self.run_id)
@@ -1086,11 +1086,11 @@ class CollectionTests(unittest.TestCase):
         record["status"] = "failed"
         record_path.write_text(json.dumps(record))
         # The VM is still running (the failed creation left it up).
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "running")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
         result = self.lab.workers().collect(self.run_id)
         self.assertEqual(result["status"], "success", result)
         # collect halts the VM once it is done — same guarantee as frozen states.
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
 
 
 class LogTests(unittest.TestCase):
@@ -1182,12 +1182,13 @@ class ExportTests(unittest.TestCase):
         token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         secret = "s3cr3t-session-value"
         home = str(Path.home())
+        identity = str(uuid.uuid4())
         private = [secret, token, home, str(self.lab.repo), str(self.lab.state), "192.0.2.17", "00:1C:42:AB:CD:EF",
-                   "001C42ABCDEF", record["vm_id"], record["vm_id"].strip("{}"), record["reset_snapshot_id"],
+                   identity, record["image"],
                    record["worker"], self.run_id, "-----BEGIN OPENSSH PRIVATE KEY-----"]
         self.lab.guest.stdout = (
             f"token {token} for {secret}\nhome {home}/.config\nrepo {self.lab.repo}/build\nguest 192.0.2.17 "
-            f"mac 00:1C:42:AB:CD:EF / 001C42ABCDEF\nvm {record['vm_id']} {record['worker']}\n"
+            f"mac 00:1C:42:AB:CD:EF / {{{identity}}} {identity}\nvm {record['image']} {record['worker']}\n"
             "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
             "test result: FAILED. 3 passed; 1 failed\n").encode()
         self.lab.guest.exit_code = 101
@@ -1209,8 +1210,8 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(json.loads((out / "exec/0001/result.json").read_text())["data"]["exit_code"], 101)
         stdout = (out / "exec/0001/stdout").read_bytes()
         self.assertIn(b"test result: FAILED. 3 passed; 1 failed", stdout)
-        for label in (b"<token>", b"<redacted:API_TOKEN>", b"<home>", b"<ip>", b"<mac>", b"<vm-id>", b"<vm-name>",
-                      b"<private-key>"):
+        for label in (b"<token>", b"<redacted:API_TOKEN>", b"<home>", b"<ip>", b"<mac>", b"<uuid>", b"<baseline-vm>",
+                      b"<vm-name>", b"<private-key>"):
             self.assertIn(label, stdout)
         manifest = json.loads((out / "manifest.json").read_text())
         self.assertTrue(manifest["withheld"])
@@ -1251,11 +1252,11 @@ class FrozenSupervisionTests(unittest.TestCase):
         self.dies_during("source.bundle")
         with self.assertRaises(KeyboardInterrupt):
             self.lab.workers().reset(self.run_id)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "running")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
         # The supervisor the reset started halts the half-reset worker on its own.
         self.assertIn(self.run_id, self.lab.supervisors)
         self.lab.supervise(self.run_id)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         record = json.loads((self.rdir / "worker.json").read_text())
         self.assertEqual(record["status"], "failed")
 
@@ -1264,21 +1265,45 @@ class FrozenSupervisionTests(unittest.TestCase):
         self.dies_during("diff --cached")
         with self.assertRaises(KeyboardInterrupt):
             self.lab.workers().collect(self.run_id)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "running")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "running")
         self.assertIn(self.run_id, self.lab.supervisors)
         self.lab.supervise(self.run_id)
-        self.assertEqual(self.lab.prlctl.vms[self.vm]["state"], "stopped")
+        self.assertEqual(self.lab.fake.vms[self.vm]["state"], "stopped")
         self.assertEqual(json.loads((self.rdir / "worker.json").read_text())["status"], "retained")
+
+    def test_a_reset_that_cannot_clone_says_what_is_left(self):
+        self.lab.guest.fail_on = None
+        with mock.patch.object(self.lab.tart, "restore", side_effect=tart.TartError("no space")):
+            result = self.lab.workers().reset(self.run_id)
+        self.assertEqual(result["status"], "environment_failure")
+        self.assertEqual(codes(result), {"reset_incomplete"})
+        self.assertIsNotNone(result["data"]["collected"])
+        self.assertEqual(self.lab.workers().destroy(self.run_id)["status"], "success")
+
+    def test_a_destroy_that_waited_for_another_one_finds_it_done(self):
+        workers, other = self.lab.workers(), self.lab.workers()
+        self.lab.guest.fail_on = None
+        real = worker.locked
+
+        def after_the_other(path, wait=True):
+            with mock.patch.object(worker, "locked", real):
+                if self.lab.reg.get(self.vm):
+                    other.destroy(self.run_id)
+            return real(path, wait)
+        with mock.patch.object(worker, "locked", after_the_other):
+            result = workers.destroy(self.run_id)
+        self.assertEqual((result["status"], result["summary"]),
+                         ("success", f"worker {self.run_id} was already destroyed"))
 
     def test_reconciliation_halts_a_running_halted_worker(self):
         # Booted by a controller that died before it could start a supervisor.
-        self.lab.prl.start(self.vm)
+        self.lab.tart.start(self.vm)
         status = self.lab.workers().status()
         self.assertEqual(status["data"]["workers"][0]["vm_state"], "stopped")
 
 
 class EnsureTests(unittest.TestCase):
-    """The detached supervisor process, started for real (no Parallels involved)."""
+    """The detached supervisor process, started for real (no Tart involved)."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

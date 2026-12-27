@@ -19,6 +19,7 @@ next one adopts them and reads each command's exit status from the guest. No
 host service is installed: the process is a plain child of the controller that
 outlives it.
 """
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -29,7 +30,7 @@ import time
 import contracts
 import guest
 import lease
-import parallels
+import tart
 import template
 import worker
 
@@ -88,7 +89,9 @@ def serve(workers, run_id, lease_fd=None):
     create` as `lease_fd`, or taken back on a restart while the run still
     holds it."""
     lock = worker.run_dir(workers.state, run_id) / "supervisor.lock"
-    with worker.locked(lock, wait=False) as got:
+    # The one that inherits the lease waits: a supervisor started meanwhile by
+    # reconciliation has no lease and gives way at once.
+    with worker.locked(lock, wait=lease_fd is not None) as got:
         if not got:
             return  # another supervisor already watches this run
         record = worker._load(worker.run_dir(workers.state, run_id) / "worker.json")
@@ -97,6 +100,10 @@ def serve(workers, run_id, lease_fd=None):
             held = workers.rehold(run_id)
             if held is None:
                 return  # the lease is gone; rehold recorded why
+        # Tells a reset that the lease is in hand; dropped when this process ends.
+        leased = open(worker.lease_lock(workers.state, run_id), "a") if held or lease_fd is not None else None
+        if leased:
+            fcntl.flock(leased, fcntl.LOCK_EX)
         workers.event(run_id, "supervisor_started", pid=os.getpid())
         watch = Supervisor(workers, run_id)
         while True:
@@ -216,7 +223,7 @@ class Supervisor:
             with open(edir / "stdout", "wb") as out, open(edir / "stderr", "wb") as err:
                 proc = g.spawn(worker.exec_command(command["argv"], command["cwd"], command["env"],
                                                    command["timeout_s"], *files), out, err)
-        except (guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded, worker.Refused) as err:
+        except (guest.GuestError, tart.TartError, template.DeadlineExceeded, worker.Refused) as err:
             self._contain(worker._reason(err))
             return False
         self.procs[name] = proc
@@ -247,7 +254,7 @@ class Supervisor:
             # _after_exec kills the process group before removing the pid file when
             # no exit status was recorded, so no separate kill_command is needed.
             after = self._after(name)
-        except (guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded, worker.Refused) as err:
+        except (guest.GuestError, tart.TartError, template.DeadlineExceeded, worker.Refused) as err:
             self._contain(worker._reason(err))
             return
         # Checkpointed before the result is published, so whoever acts on the
@@ -288,13 +295,13 @@ class Supervisor:
         try:
             self._connect("cleanup").run(worker.kill_command(worker.guest_file(self.run_id, name, "pid")),
                                          self.w._bound("command"))
-        except (guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded, worker.Refused) as err:
+        except (guest.GuestError, tart.TartError, template.DeadlineExceeded, worker.Refused) as err:
             self._contain(f"{message}; killing it failed: {worker._reason(err)}")
             return
         self._reap(name, state)
         try:
             after = self._after(name)
-        except (guest.GuestError, parallels.ParallelsError, template.DeadlineExceeded, worker.Refused) as err:
+        except (guest.GuestError, tart.TartError, template.DeadlineExceeded, worker.Refused) as err:
             self._contain(worker._reason(err))
             return
         self.w.event(self.run_id, code, exec=name, reason=message)
@@ -322,15 +329,15 @@ class Supervisor:
         record = self._record()
         vm, notes = record["worker"], []
         try:
-            self.w.prl.capture(vm, worker.console_path(self.w.state, self.run_id))
-        except parallels.ParallelsError as err:
+            self.w.tart.capture(vm, worker.console_path(self.w.state, self.run_id))
+        except tart.TartError as err:
             notes.append(f"console capture failed: {err}")
         _, _, missing = self.w.collect_run(record, reachable=False)
         try:
-            self.w.prl.stop(vm, kill=True)
+            self.w.tart.stop(vm)
             record["status"] = "stopped"
             self.w._save(record)
-        except parallels.ParallelsError as err:
+        except tart.TartError as err:
             notes.append(f"stopping {vm} failed: {err}")
         for proc in self.procs.values():
             proc.kill()
@@ -363,7 +370,7 @@ class Supervisor:
             if record["status"] in ("ready", "provisioning"):
                 try:
                     self.w.halt(record)
-                except parallels.ParallelsError as err:
+                except tart.TartError as err:
                     missing.append(f"halting the worker failed: {err}")
                 record["status"] = "expired"
                 self.w._save(record)
@@ -386,7 +393,7 @@ class Supervisor:
                 return
             # Its source never arrived, so nothing in it is worth a clean shutdown.
             if self.w._running(record["worker"]):
-                self.w.prl.stop(record["worker"], kill=True)
+                self.w.tart.stop(record["worker"])
             record["status"] = "failed"
             self.w._save(record)
             self.w.event(self.run_id, "interrupted", reason="a creation or reset ended before its source was in place")
