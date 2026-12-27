@@ -32,11 +32,11 @@ class RealConcurrencyTests(unittest.TestCase):
         self.assertEqual(workers(), set(), "a worker is already registered; destroy it first")
         cap = vmctl("doctor")["data"]["config"]["concurrency"]["linux_workers"]
         self.assertEqual(cap, 2, "these tests fill the default of two Linux workers")
-        before = host_vms()
+        before = host_vms(ROOT)
         baselines = {vm for vm, e in registry().items() if e["role"] != "worker"}
 
         def untouched():
-            after = host_vms()
+            after = host_vms(ROOT)
             self.assertLessEqual(set(before), set(after))
             self.assertEqual({k: after[k] for k in baselines}, {k: before[k] for k in baselines})
             self.assertEqual(workers(), set(), "a worker outlived its test")
@@ -63,7 +63,7 @@ class RealConcurrencyTests(unittest.TestCase):
         vm = record(run_id)["worker"]
         result = vmctl("worker", "destroy", run_id)
         self.assertEqual(result["status"], "success", result["findings"])
-        self.assertNotIn(vm, host_vms())
+        self.assertNotIn(vm, host_vms(ROOT))
 
     def test_two_linux_workers_run_side_by_side(self):
         # Both creations race; admission and the claim are serialised by the controller lock.

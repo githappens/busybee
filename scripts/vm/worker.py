@@ -49,7 +49,8 @@ EXEC_NAME = re.compile(r"^\d{4}$")
 BINARIES = ("busybee", "bzb", "bzbd")
 STREAMS = ("stdout", "stderr")
 POLL_S = 1
-# How long a reset waits for the macOS slot's lock when a waiter is looking at it.
+# How long a reset waits for the macOS slot's lock when a waiter is looking at
+# it, or for a supervisor that is just taking the lease up.
 RETAKE_S = 10
 # Run files that are evidence; anything else there is controller bookkeeping.
 EVIDENCE_FILES = ("command.json", "result.json", "stdout", "stderr", "source.json", "commits.bundle",
@@ -136,6 +137,11 @@ def locked(path, wait=True):
 def held(path):
     with locked(path, wait=False) as got:
         return not got
+
+
+def lease_lock(state, run_id):
+    """Held by the run's supervisor while it holds the macOS slot's lease."""
+    return run_dir(state, run_id) / "lease.lock"
 
 
 def finalize(edir, outcome):
@@ -425,11 +431,10 @@ class Workers(template.Lab):
         looked at; no other VM is touched."""
         workers, findings = [], []
         for vm, entry in sorted(self.reg.entries().items()):
-            if entry["role"] == "validation" and self.clock() >= run_deadline(entry):
-                # Its operation is bounded by that deadline and removes it, unless it was killed.
-                notes = self._drop_clone(vm, entry)
-                findings.append(contracts.finding("abandoned_clone", f"{vm} outlived the operation that used it: "
-                                                  + ("; ".join(notes) or "removed"), "warning"))
+            if self._abandoned(vm, entry):
+                left = self._drop_abandoned(vm, entry)
+                findings.append(contracts.finding("abandoned_vm", f"{vm} outlived the operation that used it: "
+                                                  + (left or "removed"), "warning"))
             if entry["role"] != "worker":
                 continue
             run_id = entry["run_id"]
@@ -615,24 +620,46 @@ class Workers(template.Lab):
 
     # The macOS slot: one guest at a time, leased (lease.py, §macOS workers)
 
-    def _drop_clone(self, vm, entry):
-        """Remove a probe's or validation's clone whose controller was killed."""
-        rdir = run_dir(self.state, entry["run_id"])
+    def _candidate(self, entry):
+        return template.candidate_dir(self.state, entry["template"], entry["run_id"]) / "candidate.json"
+
+    def _abandoned(self, vm, entry):
+        """Whether `vm` was for a probe, a validation or a template build that
+        ended without removing it. A built candidate stays: it is a baseline."""
+        if entry["role"] == "worker" or self.reg.in_use(vm):
+            return False
+        return entry["role"] == "validation" or (_load(self._candidate(entry)) or {}).get("status") in (
+            "building", "failed")
+
+    def _remove(self, vm, rdir):
+        """Dispose of a guest nothing uses; why it is still there, or None. A
+        console that could not be saved does not count against it."""
         rdir.mkdir(parents=True, exist_ok=True)
-        return self._dispose(vm, rdir / "lost-console.png")
+        notes = self._dispose(vm, rdir / "lost-console.png")
+        return "; ".join(notes) if self.reg.owns(vm) else None
+
+    def _drop_abandoned(self, vm, entry):
+        if entry["role"] == "validation":
+            return self._remove(vm, run_dir(self.state, entry["run_id"]))
+        path = self._candidate(entry)
+        left = self._remove(vm, path.parent)
+        record = _load(path)
+        if record["status"] == "building":
+            template._write_json(path, {**record, "status": "failed", "reason": "the build's controller ended"})
+        return left
 
     def _slot_blocked(self):
         """Why a free slot lock still cannot be granted, or None. A holder
         halted with its evidence (retained, stopped, expired) keeps the slot
         until it is destroyed. One whose lease process died has lost it: its
-        guest, which nothing watches any more, is removed, and so is the clone
-        of a probe or validation killed inside the slot."""
+        guest, which nothing watches any more, is removed, and so is that of a
+        probe or template operation killed inside the slot."""
         with locked(self.state / "controller.lock"):
             for vm, entry in self.reg.entries().items():
-                if entry["role"] == "validation" and entry["template"] == "macos":
-                    notes = self._drop_clone(vm, entry)
-                    if notes:
-                        return f"the abandoned clone {vm} could not be removed: {'; '.join(notes)}"
+                if entry["template"] == "macos" and self._abandoned(vm, entry):
+                    left = self._drop_abandoned(vm, entry)
+                    if left:
+                        return f"the abandoned guest {vm} could not be removed: {left}"
                 if entry["role"] != "worker" or entry["template"] != "macos":
                     continue
                 holder = entry["run_id"]
@@ -647,9 +674,9 @@ class Workers(template.Lab):
                     if record and record["status"] in ("ready", "provisioning"):
                         # Its supervisor held the lease; the lock being free means it is gone.
                         self._lose_lease(record, "its supervisor ended while it held the macOS slot")
-                    notes = self._dispose(vm, rdir / "lost-console.png")
-                    if notes:
-                        return f"run {holder}'s guest could not be removed: {'; '.join(notes)}"
+                    left = self._remove(vm, rdir)
+                    if left:
+                        return f"run {holder}'s guest could not be removed: {left}"
         return None
 
     def hold_slot(self, run_id):
@@ -701,17 +728,17 @@ class Workers(template.Lab):
         return None
 
     def _retake(self, run_id):
-        """The slot's lock for a halted macOS worker about to work again, whose
-        supervisor has ended; None while that supervisor still holds it. Until
-        now its evidence kept the slot, so only a waiter looking at the lock can
-        hold it, and only for a moment."""
+        """The slot's lock for a macOS worker being reset whose supervisor has
+        ended; None while a supervisor holds the lease. The reset holds the
+        run's operation lock, so no waiter is granted the slot meanwhile: one
+        looking at the lock has it only for a moment."""
         until = self.clock() + RETAKE_S
-        while not held(run_dir(self.state, run_id) / "supervisor.lock"):
+        while not held(lease_lock(self.state, run_id)):
             lock = self.slot.try_hold()
             if lock is not None:
                 return lock
             if self.clock() >= until:
-                raise Refused("lease_lost", f"the macOS slot passed on from run {run_id}; destroy it")
+                raise Refused("lease_lost", "something else holds the macOS slot")
             self.sleep(lease.POLL_S)
         return None
 
@@ -1107,12 +1134,14 @@ class Workers(template.Lab):
 
     def reset(self, run_id):
         op = "worker reset"
-        vm, record = self._owned(run_id)
-        if record["status"] == "failed":
-            raise Refused("worker_not_ready", f"worker {run_id} failed creation; destroy it")
-        if self._run_window(record) <= 0:
-            raise Refused("run_deadline_passed", f"worker {run_id}'s run ended at {record['deadline']}; destroy it")
+        self._owned(run_id)
         with locked(self._lock(run_id)):
+            vm, record = self._owned(run_id)  # as whatever held the lock left it
+            if record["status"] == "failed":
+                raise Refused("worker_not_ready", f"worker {run_id} failed creation; destroy it")
+            if self._run_window(record) <= 0:
+                raise Refused("run_deadline_passed", f"worker {run_id}'s run ended at {record['deadline']}; "
+                              "destroy it")
             try:  # before anything touches the worker, which stays as it is
                 self.unmodified(record)
             except template.BaselineModified as err:
@@ -1133,16 +1162,16 @@ class Workers(template.Lab):
                 meta = json.loads(meta_path.read_text())
                 if not meta.get("final_at"):
                     template._write_json(meta_path, {**meta, "final_at": _stamp(_now())})
-            slot = self._retake(run_id) if record["template"] == "macos" and \
-                record["status"] in contracts.FROZEN_STATES else None
             # Saved first: a reset that dies on the way leaves a worker without its source.
             record["status"] = "provisioning"
             self._save(record)
-            allocation = record["allocation"]
+            allocation, slot = record["allocation"], None
             try:
                 self.tart.restore(vm, record["image"], allocation["cpus"], allocation["memory_mib"])
                 self.event(run_id, "reset", image=record["image"])
                 # Halts the worker if this process dies before the source is back.
+                # A halted worker's supervisor may have ended, and its lease with it.
+                slot = self._retake(run_id) if record["template"] == "macos" else None
                 if slot:
                     self.supervise(run_id, lease=slot)
                 else:

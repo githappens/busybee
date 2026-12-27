@@ -145,8 +145,10 @@ validated baseline like a Linux one, deleted when its run is destroyed.
   baseline, and waits until command access and the Nix store are ready. A
   guest whose lease process died is removed before the next grant, and its run
   is recorded as `lease_lost`. Building or validating a macOS template and
-  `probe macos` hold the slot too, and a clone one of them left behind when it
-  was killed is removed the same way.
+  `probe macos` hold the slot too, and a guest one of them left behind when it
+  was killed is removed the same way. `status` and `worker create` remove such
+  guests on both platforms; a lock held by the process that claimed the guest
+  tells them from one in use.
 - **Evidence first.** A holder halted with uncollected evidence (`retained`,
   `stopped`, `expired`) keeps the slot until it is destroyed, so no grant
   removes its guest under it.

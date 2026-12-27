@@ -3,6 +3,7 @@
 See docs/design/agent-lab.md §Build and validate templates and §macOS workers.
 """
 from pathlib import Path
+import fcntl
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ from test_tart import FakeTart, VERSION
 import registry
 import scenario
 import supervisor
+import tart
 import template
 import terminal_ops
 import worker
@@ -327,6 +329,12 @@ class ValidationTests(unittest.TestCase):
         with mock.patch.object(macos.subprocess, "run", return_value=silent), self.assertRaises(RuntimeError):
             macos.open_logins(g, 5)
 
+    def test_the_image_login_ignores_the_user_s_ssh_configuration(self):
+        done = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(macos.subprocess, "run", return_value=done) as run:
+            macos.authorize("192.0.2.30", "fixture", "fixture", "fixture-public", self.lab.state / "known_hosts", 5)
+        self.assertEqual(run.call_args.args[0][:3], ["ssh", "-F", "/dev/null"])
+
     def test_a_reset_that_keeps_a_marker_is_rejected(self):
         original = self.lab.connect
 
@@ -359,6 +367,7 @@ class Leases:
         self.guest = FakeGuest()
         self.now = 1_000_000.0
         self.held = {}  # run id -> the descriptor its supervisor holds
+        self.leased = {}  # run id -> the lock that says its supervisor has the lease
         self.supervisors = {}
         test.addCleanup(lambda: [os.close(fd) for fd in self.held.values()])
 
@@ -382,6 +391,8 @@ class Leases:
     def supervise(self, run_id, lease=None):
         if lease is not None:
             self.held[run_id] = os.dup(lease.fileno())
+            self.leased[run_id] = open(worker.lease_lock(self.state, run_id), "a")
+            fcntl.flock(self.leased[run_id], fcntl.LOCK_EX | fcntl.LOCK_NB)
         if run_id not in self.supervisors:
             self.supervisors[run_id] = supervisor.Supervisor(self.workers(), run_id,
                                                              alive=lambda pid: pid in self.guest.live)
@@ -395,6 +406,7 @@ class Leases:
 
     def kill_supervisor(self, run_id):
         os.close(self.held.pop(run_id))
+        self.leased.pop(run_id).close()
 
     def connect(self, record, deadline):
         self.guest.vm = self.lab.fake.vms[record["worker"]]
@@ -496,25 +508,54 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.l.workers().destroy(dead)["status"], "success")
         self.assertEqual(self.l.reg.get(self.l.slot()[0])["run_id"], after)
 
-    def abandoned(self, name, deadline="2026-10-01T00:00:00Z"):
-        """The clone of a probe or validation whose controller was killed."""
+    def operation_vm(self, name, role="validation", status=None, killed=True):
+        """The guest of a probe, validation or template build, whose controller
+        was killed unless told otherwise."""
         run_id = contracts.new_run_id()
-        vm = f"{registry.PREFIX}val-{name}-{run_id}"
-        self.l.reg.claim(vm, "validation", name, run_id, deadline)
+        vm = f"{registry.PREFIX}{'tpl' if role == 'candidate' else 'val'}-{name}-{run_id}"
+        if status:
+            cdir = template.candidate_dir(self.l.state, name, run_id)
+            cdir.mkdir(parents=True)
+            template._write_json(cdir / "candidate.json", {"run_id": run_id, "vm": vm, "status": status})
+        self.l.reg.claim(vm, role, name, run_id, "2026-10-01T00:00:00Z")
         self.fake.add(vm, state="running")
+        if killed:
+            os.close(self.l.reg.live.pop(vm))  # what the kernel does when the process ends
         return vm
 
     def test_a_clone_a_killed_probe_left_is_removed_before_the_next_grant(self):
-        vm = self.abandoned("macos", deadline="2099-01-01T00:00:00Z")
-        self.l.create()  # the slot's lock was free, so nothing uses that clone
+        vm = self.operation_vm("macos")
+        self.l.create()
         self.assertNotIn(vm, self.fake.vms)
         self.assertIsNone(self.l.reg.get(vm))
 
-    def test_status_removes_an_abandoned_clone_once_its_deadline_passed(self):
-        self.l.now = 2_000_000_000.0
-        gone, live = self.abandoned("linux"), self.abandoned("linux", deadline="2099-01-01T00:00:00Z")
+    def test_a_guest_a_killed_build_left_is_removed_before_the_next_grant(self):
+        vm = self.operation_vm("macos", role="candidate", status="building")
+        self.l.create()
+        self.assertNotIn(vm, self.fake.vms)
+        self.assertIsNone(self.l.reg.get(vm))
+        [record] = [json.loads(p.read_text()) for p in self.l.state.glob("templates/macos/**/candidate.json")
+                    if vm in p.read_text()]
+        self.assertEqual(record["status"], "failed")
+
+    def test_built_candidates_are_never_taken_for_abandoned(self):
+        for status in ("built", "validated", "rejected"):
+            vm = self.operation_vm("macos", role="candidate", status=status)
+            self.l.workers().status()
+            self.assertIsNone(self.l.workers()._slot_blocked())
+            self.assertIn(vm, self.fake.vms, status)
+
+    def test_a_clone_whose_console_cannot_be_saved_still_frees_the_slot(self):
+        vm = self.operation_vm("macos")
+        with mock.patch.object(self.l.lab.tart, "capture", side_effect=tart.TartError("no display")):
+            self.assertIsNone(self.l.workers()._slot_blocked())
+        self.assertNotIn(vm, self.fake.vms)
+
+    def test_status_removes_what_a_killed_operation_left_and_nothing_in_use(self):
+        self.l.now = 2_000_000_000.0  # past every deadline: a host that slept is no reason to delete
+        gone, live = self.operation_vm("linux"), self.operation_vm("linux", killed=False)
         status = self.l.workers().status()
-        self.assertIn("abandoned_clone", codes(status))
+        self.assertIn("abandoned_vm", codes(status))
         self.assertNotIn(gone, self.fake.vms)
         self.assertIn(live, self.fake.vms)
         self.assertIn(BASELINE_VM, self.fake.vms)
@@ -555,6 +596,70 @@ class LeaseTests(unittest.TestCase):
         self.assertIn(run_id, self.l.held)
         self.assertIn("lease_wait_timeout", codes(self.l.workers().create("macos", self.l.revision)))
         self.assertEqual(self.record(run_id)["status"], "ready")
+
+    def test_a_reset_after_the_supervisor_died_takes_the_lease_back(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        self.assertEqual(self.l.workers().reset(run_id)["status"], "success")
+        self.assertIn(run_id, self.l.held)
+
+    def test_a_reset_is_not_fooled_by_a_supervisor_without_the_lease(self):
+        # `vmctl status` started one meanwhile; it gives way as soon as it looks.
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        with worker.locked(worker.run_dir(self.l.state, run_id) / "supervisor.lock"):
+            self.assertEqual(self.l.workers().reset(run_id)["status"], "success")
+        self.assertIn(run_id, self.l.held)
+
+    def test_a_reset_reads_the_worker_once_it_has_its_lock(self):
+        run_id = self.l.create()
+        workers, real = self.l.workers(), worker.locked
+
+        def destroyed_first(path, wait=True):
+            if path == workers._lock(run_id):
+                with mock.patch.object(worker, "locked", real):
+                    self.assertEqual(self.l.workers().destroy(run_id)["status"], "success")
+            return real(path, wait)
+        with mock.patch.object(worker, "locked", destroyed_first), self.assertRaises(worker.Refused) as refused:
+            workers.reset(run_id)
+        self.assertEqual(refused.exception.code, "target_not_owned")
+        self.assertNotIn(contracts.worker_name(run_id), self.fake.vms)
+
+    def test_a_reset_gives_up_when_the_slot_stays_taken(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.l.supervisors.clear()
+        other = self.l.workers().slot.try_hold()
+        self.addCleanup(other.close)
+        result = self.l.workers().reset(run_id)
+        self.assertEqual(codes(result), {"reset_incomplete"})
+        self.assertIn("slot", result["findings"][0]["message"])
+        self.assertNotEqual(self.record(run_id)["status"], "ready")
+
+    def serve(self, run_id, lease_fd=None):
+        """What each tick of a real supervisor process's loop saw: whether the
+        run's lease lock was held."""
+        seen = []
+
+        def tick(watch):
+            seen.append(worker.held(worker.lease_lock(self.l.state, run_id)))
+            return False
+        with mock.patch.object(supervisor.Supervisor, "tick", tick), mock.patch.object(supervisor.time, "sleep"):
+            supervisor.serve(self.l.workers(), run_id, lease_fd)
+        return seen
+
+    def test_a_supervisor_says_that_it_holds_the_lease(self):
+        run_id = self.l.create()
+        self.l.kill_supervisor(run_id)
+        self.assertEqual(self.serve(run_id), [True])  # taken back
+        held = self.l.workers().slot.try_hold()
+        self.addCleanup(held.close)
+        self.assertEqual(self.serve(run_id, held.fileno()), [True])  # inherited
+        self.assertFalse(worker.held(worker.lease_lock(self.l.state, run_id)))
+        with worker.locked(self.l.workers()._lock(run_id)):  # started without it during a reset
+            self.assertEqual(self.serve(run_id), [])
 
     def test_a_restarted_supervisor_takes_its_lease_back_only_while_it_holds_it(self):
         run_id = self.l.create()

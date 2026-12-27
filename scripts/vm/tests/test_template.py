@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,29 @@ class OwnershipTests(unittest.TestCase):
             again.claim("busybee-lab-a", "candidate", "linux", run_id, "2026-10-01T00:00:00Z")
         again.release("busybee-lab-a")
         self.assertIsNone(registry.Registry(self.state).get("busybee-lab-a"))
+
+    def test_racing_controllers_lose_no_claim(self):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import registry; r = registry.Registry(sys.argv[2])\n"
+                  "for i in range(40): r.claim(f'busybee-lab-{sys.argv[3]}-{i}', 'worker', 'linux', 'r', None)")
+        here = str(Path(registry.__file__).parent)
+        racing = [subprocess.Popen([sys.executable, "-c", script, here, str(self.state), n]) for n in "abc"]
+        self.assertEqual([p.wait() for p in racing], [0, 0, 0])
+        self.assertEqual(len(registry.Registry(self.state).entries()), 120)
+
+    def test_an_operation_s_vm_is_in_use_until_its_controller_ends(self):
+        script = ("import sys, time; sys.path.insert(0, sys.argv[1]); import registry\n"
+                  "registry.Registry(sys.argv[2]).claim('busybee-lab-a', 'validation', 'linux', 'r', None)\n"
+                  "r = registry.Registry(sys.argv[2]); r.claim('busybee-lab-b', 'candidate', 'linux', 'r', None)\n"
+                  "print('claimed', flush=True); time.sleep(60)")
+        child = subprocess.Popen([sys.executable, "-c", script, str(Path(registry.__file__).parent), str(self.state)],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline(), "claimed\n")
+        reg = registry.Registry(self.state)
+        self.assertTrue(reg.in_use("busybee-lab-b"))
+        child.kill()
+        child.wait()
+        self.assertFalse(reg.in_use("busybee-lab-b"))
 
 
 class CleanupTests(unittest.TestCase):

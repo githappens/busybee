@@ -19,6 +19,7 @@ next one adopts them and reads each command's exit status from the guest. No
 host service is installed: the process is a plain child of the controller that
 outlives it.
 """
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -99,6 +100,10 @@ def serve(workers, run_id, lease_fd=None):
             held = workers.rehold(run_id)
             if held is None:
                 return  # the lease is gone; rehold recorded why
+        # Tells a reset that the lease is in hand; dropped when this process ends.
+        leased = open(worker.lease_lock(workers.state, run_id), "a") if held or lease_fd is not None else None
+        if leased:
+            fcntl.flock(leased, fcntl.LOCK_EX)
         workers.event(run_id, "supervisor_started", pid=os.getpid())
         watch = Supervisor(workers, run_id)
         while True:
