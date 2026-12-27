@@ -21,8 +21,6 @@ def in_flight(jobs):
 
 
 def mean_in_flight(jobs, begin, end):
-    if end <= begin:
-        return None
     return sum(max(0.0, min(e, end) - max(s, begin)) for s, e in jobs) / (end - begin)
 
 

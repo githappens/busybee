@@ -134,7 +134,7 @@ class Build:
             raise RuntimeError(f"{self.name} exited {self.client.returncode}: {''.join(self.messages)}")
         jobs = []
         for line in self.log.read_text().splitlines():
-            start, end, _ = line.split(" ", 2)
+            start, end = line.split()
             jobs.append((int(start) / 1e9, int(end) / 1e9))
         return {"submitted": self.submitted, "admitted": self.admitted, "exited": self.exited, "jobs": sorted(jobs)}
 
@@ -212,7 +212,7 @@ def plans(args):
     late = [("short", [(n, roles[n]) for n in order]) for order in itertools.permutations(roles)]
     for repeat in range(args.repeat):
         for scenario, plan in solo:
-            if scenario in args.scenario or "solo" in args.scenario:
+            if "solo" in args.scenario:
                 yield repeat, scenario, plan, "shared", 0.0
         for offset in args.offset:
             for scenario, plan in equal + late:
@@ -281,7 +281,6 @@ def report(args):
         if found:
             alone[scenario[5:]] = statistics.median(found)
             print(f"{scenario}: {spread(found)} s (n={len(found)})")
-    kinds = {"a": "equal", "b": "equal", "c": "equal", "x": "long", "y": "long", "short": "short"}
     print("\nMedian [quartiles]. Slowdown is against the same build alone.\n")
     print("| scenario | policy | offset s | n | batch s | jobs/s | slowest / fastest build | short slowdown | check s | "
           "max queue s | longest wait for first job s | longest stall s | longest completion gap s | "
