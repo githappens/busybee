@@ -46,6 +46,7 @@ Tart; `doctor` reads the pinned Tart that `infra/vm/install-tart.sh` puts under
 nix develop -c python3 scripts/vm/vmctl.py doctor
 nix develop -c python3 -m unittest discover -s scripts/vm/tests
 nix develop -c python3 -m unittest discover -s tests/scenarios/tests
+nix develop -c python3 -m unittest discover -s tests/studies/jobserver
 ```
 
 ## Crate layout
