@@ -374,7 +374,7 @@ class Workers(template.Lab):
         g.wait(deadline)
         if record["template"] == "macos" and not macos.wait_for_nix(g, deadline, lambda: self._bound("command"),
                                                                      self.sleep):
-            raise guest.GuestError("the macOS guest answers, but its Nix store did not mount")
+            raise guest.GuestError("the macOS guest answers, but its Nix store did not come up")
         return g
 
     def _guest(self, record, boot=False):

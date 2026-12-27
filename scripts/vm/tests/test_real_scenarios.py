@@ -162,8 +162,13 @@ class RealScenarioTests(unittest.TestCase):
             self.assertEqual(found["cleanup"]["remaining"], [])
             self.assert_no_scenario_processes(run_id)
             failures.append(record["failed"])
-        self.assertIn("task_runs", failures[0])
-        self.assertEqual(failures[0], failures[1])
+            # pueued never starts here, so bzbd is busy for just over the 3 s a
+            # client waits: whether status gets its answer is a matter of timing.
+            if "lease_released" in record["failed"]:
+                [why] = [a["detail"] for a in found["assertions"] if a["name"] == "lease_released"]
+                self.assertIn("bzbd took the request but did not answer within 3s", why)
+        for failed in failures:
+            self.assertEqual([name for name in failed if name != "lease_released"], ["task_runs"])
 
         collected = vmctl("collect", run_id)
         self.assertEqual(collected["status"], "success", collected["findings"])

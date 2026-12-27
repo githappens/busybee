@@ -329,6 +329,21 @@ class ValidationTests(unittest.TestCase):
         with mock.patch.object(macos.subprocess, "run", return_value=silent), self.assertRaises(RuntimeError):
             macos.open_logins(g, 5)
 
+    def test_a_nix_store_whose_daemon_does_not_answer_is_not_ready(self):
+        # A guest can mount /nix and run nix seconds before the daemon accepts a connection.
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = {"mount": "echo '/dev/disk3s7 on /nix (apfs, local)'",
+                     "nix": f'case "$1" in --version) echo nix ;; *) test -e {tmp}/daemon ;; esac'}
+            for name, body in stubs.items():
+                Path(tmp, name).write_text(f"#!/bin/sh\n{body}\n")
+                Path(tmp, name).chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            def ready():
+                return subprocess.run(["sh", "-c", macos.NIX_READY], env=env, capture_output=True).returncode == 0
+            self.assertFalse(ready())
+            Path(tmp, "daemon").touch()
+            self.assertTrue(ready())
+
     def test_the_image_login_ignores_the_user_s_ssh_configuration(self):
         done = subprocess.CompletedProcess([], 0, b"", b"")
         with mock.patch.object(macos.subprocess, "run", return_value=done) as run:

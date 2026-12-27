@@ -34,7 +34,7 @@ DEV_TOOLS = (("xcode-select -p", "the Command Line Tools are not installed"),
              ("xcrun --find clang", "the Command Line Tools have no clang"),
              ("git --version", "git is only Apple's install shim"),
              ("timeout --version", "GNU timeout, which bounds every exec, is not on PATH"))
-NIX_READY = "mount | grep -q ' on /nix ' && nix --version"
+NIX_READY = "mount | grep -q ' on /nix ' && nix --version && nix store info --store daemon"
 NIX_POLL_S = 2
 
 
@@ -44,7 +44,8 @@ def checkout(user):
 
 def wait_for_nix(g, until, bound, sleep=time.sleep):
     """Whether the Nix store came up before `until` (monotonic). SSH answers
-    before /nix is mounted, so command access alone is not readiness."""
+    before /nix is mounted, and nix runs before its daemon takes connections,
+    so neither alone is readiness."""
     while True:
         if g.run(NIX_READY, bound(), check=False)[0] == 0:
             return True
@@ -121,8 +122,8 @@ class MacLab(template.Lab):
     def _prerequisites(self, g, passed):
         if not wait_for_nix(g, self._until(self.config["deadlines"]["command"]), lambda: self._bound("command"),
                             self.sleep):
-            raise RuntimeError("the Nix store is not mounted at /nix, or nix does not run: an encrypted store "
-                               "waits for a password at boot")
+            raise RuntimeError("the Nix store is not mounted at /nix, or its daemon does not answer: an "
+                               "encrypted store waits for a password at boot")
         passed("nix_store", nix=g.run("nix --version", self._bound("command"))[1].strip())
         missing = [why for command, why in DEV_TOOLS if g.run(command, self._bound("command"), check=False)[0] != 0]
         if missing:
