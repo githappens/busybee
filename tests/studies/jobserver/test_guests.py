@@ -47,11 +47,14 @@ class GuestTests(unittest.TestCase):
     def test_report_keeps_runs_and_individual_builds_separate(self):
         setup = dict(record="setup", pool=3, vcpus=2, repeat=1)
         times = {n: dict(elapsed_s=i, queue_s=0) for i, n in enumerate((*guests.NAMES, "short", "check"), 1)}
-        stats = {"g2": dict(moved=1, most_held=1, wait_ms_median=1, wait_ms_p95=1, cpu_s=1, returned_at_end=1)}
+        stats = {g: dict(moved=3, most_held=1, wait_ns=[9000000, 1000000, 2000000], cpu_s=1, returned_at_end=1)
+                 for g in ("g1", "g2")}
         trials = [dict(record="trial", policy=p, builds=times, batch_s=10, check_s=10, jobs_per_s=1, mean_running=1,
                        peak_running=4, guest_peaks={"g1": 2, "g2": 2}, over_pool_s=1, peak_beyond_implicit=3,
-                       over_budget_s=0, stats=stats, offsets={"g2": dict(round_trip_ns=100)})
-                  for p in guests.POLICIES]
+                       over_budget_s=0, stats={g: dict(s, limit=n) for (g, s), n in zip(stats.items(), grants)},
+                       offsets={g: dict(offset_ns=100, round_trip_ns=100) for g in stats},
+                       offsets_after={"g1": dict(offset_ns=200), "g2": dict(offset_ns=-900)})
+                  for p, grants in zip(guests.POLICIES, [(1, 1), (2, 1), (2, 2)])]
         cut = dict(record="interrupt", stats=stats, status_after=dict(free=3), recovery_s=0.25, from_cut_s=0.5,
                    exclusive_after_last_s=1, exclusive_after_clients_s=0.5, peak_beyond_implicit=2, exits={"g2": 1})
         path = self.work / "results"
@@ -61,6 +64,11 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("| pool | 1 |"), 2)
         self.assertIn("1.0000 | 2.0000 | 3.0000 | 4.0000 | 5.0000", output.getvalue())
         self.assertIn("0.250000", output.getvalue())
+        self.assertIn("| third | 1 | 1 |", output.getvalue())
+        self.assertIn("| vcpus | 2 | 1 |", output.getvalue())
+        self.assertIn("largest absolute offset change: 1000 ns", output.getvalue())
+        self.assertIn("relay wait_ms_median: 2.00", output.getvalue())
+        self.assertIn("relay wait_ms_p95: 9.00", output.getvalue())
 
     def test_cut_waits_for_exclusive_queue_and_observes_full_pool_before_resuming(self):
         leases = [dict(label=name, state="running") for name in guests.NAMES]

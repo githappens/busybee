@@ -253,7 +253,9 @@ def trial(broker, guests, trees, policy, args, order, logs, cut=False):
             wait("short")
             start("check", [*short, "--target", "dependent"])
         for name in builds:
-            b = wait(name)
+            wait(name)
+        offsets_after = {} if cut else {name: g.offset() for name, g in guests.items()}
+        for name, b in builds.items():
             if name == "exclusive":
                 continue
             if name in guests:
@@ -287,7 +289,8 @@ def trial(broker, guests, trees, policy, args, order, logs, cut=False):
                         exclusive_after_clients_s=admitted - max(b["exited"] for b in done.values()),
                         exits={name: b.client.returncode for name, b in builds.items()})
         return dict(analysis.guest_trial(done, args.pool, args.vcpus, static=policy != "pool"),
-                    offsets=offsets, stats=stats, status_after=after, order=order, policy=policy, **loss)
+                    offsets=offsets, offsets_after=offsets_after, stats=stats, status_after=after,
+                    order=order, policy=policy, **loss)
     finally:
         for b in builds.values():
             if b.reader.is_alive():
@@ -384,15 +387,31 @@ def report(args):
                      max(t["peak_running"] for t in group), *peaks, median("over_pool_s"),
                      max(t["peak_beyond_implicit"] for t in group), max(t["over_budget_s"] for t in group)]
             print(f"| {policy} | {len(group)} | " + " | ".join(f"{n:.4f}" for n in cells) + " |")
+        print("\n| granted cores by repeat | g1 | g2 |\n|---|---|---|")
+        for policy in ("third", "vcpus"):
+            group = [t for t in trials if t["policy"] == policy]
+            grants = [", ".join(str(t["stats"][g]["limit"]) for t in group) for g in NAMES[1:]]
+            print(f"| {policy} | {grants[0]} | {grants[1]} |")
         print("\n| pool minus best static | static | change s | change % |\n|---|---|---|---|")
         for key in ("batch_s", "check_s"):
             best, delta, percent = change(trials, key)
             print(f"| {key} | {best} | {delta:+.4f} | {percent:+.4f} |")
         stats = [s for t in trials if t["policy"] == "pool" for s in t["stats"].values()]
-        for key in ("moved", "most_held", "wait_ms_median", "wait_ms_p95", "cpu_s"):
+        for key in ("moved", "most_held", "cpu_s"):
             print(f"relay {key}: {study.spread([s[key] for s in stats])}")
+        waits = [sorted(s["wait_ns"]) for s in stats]
+        # Keep the original relay's per-build order statistics.
+        for label, percentile in (("median", 50), ("p95", 95)):
+            values = [w[len(w) * percentile // 100] / 1e6 if w else 0.0 for w in waits]
+            print(f"relay wait_ms_{label}: {study.spread(values)}")
         trips = [o["round_trip_ns"] / 1e3 for t in trials for o in t["offsets"].values()]
         print(f"vsock round trip, best of 20: {study.spread(trips)} us")
+        if all("offsets_after" in t for t in trials):
+            drift = max(abs(t["offsets_after"][g]["offset_ns"] - t["offsets"][g]["offset_ns"])
+                        for t in trials for g in NAMES[1:])
+            print(f"largest absolute offset change: {drift} ns")
+        else:
+            print("largest absolute offset change unavailable (missing post-trial measurements)")
         print("\n| held at cut | recovery s | from stop request s | free at end | exclusive after last build s | after clients s | "
               "peak beyond implicit | exits |")
         print("|---|---|---|---|---|---|---|---|")

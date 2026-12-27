@@ -247,11 +247,6 @@ static int show_offset(int peer) {
   return 0;
 }
 
-static int by_value(const void *a, const void *b) {
-  long long x = *(const long long *)a, y = *(const long long *)b;
-  return (x > y) - (x < y);
-}
-
 static int run(int peer, int pooled, int limit, const char *command) {
   static long long waits[1 << 16];
   long long asked = 0;
@@ -323,10 +318,9 @@ static int run(int peer, int pooled, int limit, const char *command) {
   getrusage(RUSAGE_SELF, &used);
   fprintf(stderr, "relay: {\"wait_ns\": [");
   for (int i = 0; i < moved; i++) fprintf(stderr, "%s%lld", i ? ", " : "", waits[i]);
-  qsort(waits, (size_t)moved, sizeof *waits, by_value);
   fprintf(stderr, "], \"limit\": %d, \"moved\": %d, \"most_held\": %d, \"returned_at_end\": %d, "
-          "\"wait_ms_median\": %.3f, \"wait_ms_p95\": %.3f, \"cpu_s\": %.6f, \"ended_ns\": %lld, \"finished\": %s}\n",
-          limit, moved, most, held, moved ? waits[moved / 2] / 1e6 : 0.0, moved ? waits[moved * 95 / 100] / 1e6 : 0.0,
+          "\"cpu_s\": %.6f, \"ended_ns\": %lld, \"finished\": %s}\n",
+          limit, moved, most, held,
           used.ru_utime.tv_sec + used.ru_stime.tv_sec + (used.ru_utime.tv_usec + used.ru_stime.tv_usec) / 1e6,
           ended, code >= 0 ? "true" : "false");
   return code >= 0 ? code : 1;

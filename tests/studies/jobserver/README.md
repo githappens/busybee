@@ -68,11 +68,13 @@ takes more than 10 % longer. A scheduler change is proposed only if no existing 
 
 The study behind [#146](https://github.com/githappens/busybee/issues/146): can builds in local VMs share the host's
 pool with better use of the CPU, or shorter waits, than with a fixed grant for each? Needs the VM lab
-([agent-lab.md](../../../docs/design/agent-lab.md)) with a promoted Linux baseline.
+([agent-lab.md](../../../docs/design/agent-lab.md)) with a promoted Linux baseline. Use the release binaries built
+above. For a measured run with eight vCPUs per guest, use
 
 ```sh
 nix develop -c nix shell --inputs-from . nixpkgs#cmake -c \
-  python3 tests/studies/jobserver/guests.py run --bin-dir build/release --work build/study --out build/study/guests.jsonl
+  python3 tests/studies/jobserver/guests.py run --bin-dir build/release --work build/study --vcpus 8 \
+  --out build/study/guests.jsonl
 nix develop -c python3 tests/studies/jobserver/guests.py report build/study/guests.jsonl
 nix develop -c python3 -m unittest discover -s tests/studies/jobserver
 ```
@@ -93,19 +95,25 @@ a jobserver of its own and keeps one token ready in it. When a job takes that on
 sends back what stays unused for 20 ms. It never lends more than the guest's vCPUs less one, because `ninja` runs one job
 on its implicit slot. The host side counts what it has lent, so losing the guest returns every token at once. The guest
 side ends the build when the host side goes away. `test_relay.py` checks that accounting on one machine.
+After startup, Ninja looks for another token only when one of its own jobs ends. With one token ready,
+a build under `pool` grows by at most one job per finished job. A static build starts at its full `-j`.
+This startup difference counts against `pool`.
 
 Host and guest talk over vsock. Job times in a guest come from its own clock, corrected by the offset measured before
-each trial. A token is permission to run one more job. It pins nothing to a core, and nothing stops a guest process that
+each trial. A second reading after each uninterrupted trial lets the report show the largest absolute change
+without adjusting job times. A token is permission to run one more job. It pins nothing to a core, and nothing stops a guest process that
 ignores the jobserver. The guest's vCPU count is the only hard limit.
 
 The last trial cuts one guest off while its build holds tokens and an exclusive request waits.
 
 ### Running and reading the guest study
 
-Use the release binaries built above. For a small functional check, add
-`--pool 6 --vcpus 3 --native 12 --guest 8 --short 2 --late 0.25 --repeat 1` to the guest run command.
-By default the study uses the lab's worker CPU and memory settings. Each guest needs at least two vCPUs and
-must fit the configured budget. Use `--root` to point to a checkout holding the lab if needed. The runner
+For a small functional check, replace `--vcpus 8` in the run command with
+`--pool 6 --vcpus 3 --native 12 --guest 8 --short 2 --late 0.25 --repeat 1`.
+By default the study uses the lab's worker CPU and memory settings. The lab budget applies to each guest.
+Allow twice the per-guest allocation in total and run no other lab guests during the study. Each guest needs
+at least two vCPUs. Choose a pool size so that `pool / 3` fits within each guest's vCPUs.
+Use `--root` to point to a checkout holding the lab if needed. The runner
 claims two disposable validation clones like the lab's Linux vsock probe and disposes of each by name on exit.
 
 For measurement choose sizes that keep the initial builds busy when the short build arrives. Run the whole set
