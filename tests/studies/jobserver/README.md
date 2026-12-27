@@ -45,7 +45,7 @@ needs no scheduler change, only a caller that knows its build is urgent.
 
 A launcher records when each compile starts and ends. The client's own messages give submission and admission. `ninja`
 runs one job on its implicit slot and takes a token for each further one, so a build's token time is its running jobs less
-one. Running jobs are not CPU use: a pool of 12 admits up to 12 jobs plus one per build.
+one. Running jobs are not CPU use: a pool of 18 admits up to 18 jobs plus one per build.
 
 ## Threshold
 
