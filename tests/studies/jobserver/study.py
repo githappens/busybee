@@ -284,9 +284,9 @@ def report(args):
     kinds = {"a": "equal", "b": "equal", "c": "equal", "x": "long", "y": "long", "short": "short"}
     print("\nMedian [quartiles]. Slowdown is against the same build alone.\n")
     print("| scenario | policy | offset s | n | batch s | jobs/s | slowest / fastest build | short slowdown | check s | "
-          "max queue s | slowest long build s | longest wait for first job s | longest stall s | longest completion gap s | "
+          "max queue s | longest wait for first job s | longest stall s | longest completion gap s | "
           "peak running |")
-    print("|" + "---|" * 15)
+    print("|" + "---|" * 14)
     keys = sorted({(t["scenario"], t["policy"], t["offset"]) for t in trials if not t["scenario"].startswith("solo")})
     for key in keys:
         group = [t for t in trials if (t["scenario"], t["policy"], t["offset"]) == key]
@@ -300,11 +300,17 @@ def report(args):
               f"{each(lambda t: t['builds']['short']['elapsed_s'] / alone['short']) if short and 'short' in alone else '-'} | "
               f"{each(lambda t: t['check_s']) if short else '-'} | "
               f"{each(lambda t: max(b['queue_s'] for b in t['builds'].values()))} | "
-              f"{each(lambda t: max(t['builds'][n]['elapsed_s'] for n in 'xy')) if short else '-'} | "
               f"{max(b['first_job_s'] for t in group for b in t['builds'].values()):.2f} | "
               f"{max(b['longest_stall_s'] for t in group for b in t['builds'].values()):.2f} | "
               f"{max(b['longest_completion_gap_s'] for t in group for b in t['builds'].values()):.2f} | "
               f"{max(t['peak_running'] for t in group)} |")
+    print("\nSubmission to last job, by launch order. The short build is left out.\n")
+    print("| scenario | policy | offset s | first s | second s | third s |\n|---|---|---|---|---|---|")
+    for key in keys:
+        times = [[t["builds"][n]["elapsed_s"] for n in t["order"] if n != "short"] for t in trials
+                 if (t["scenario"], t["policy"], t["offset"]) == key]
+        cells = [spread(column) for column in zip(*times)]
+        print(f"| {' | '.join(map(str, key))} | {' | '.join(cells + ['-'] * (3 - len(cells)))} |")
     print("\nShare of all running jobs by launch position while every build still had work, shared policy, equal builds:\n")
     print("| offset s | span | first | second | third | largest / smallest |\n|---|---|---|---|---|---|")
     for offset in sorted({t["offset"] for t in trials if t["scenario"] == "equal"}):

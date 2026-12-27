@@ -18,8 +18,8 @@ nix develop -c python3 tests/studies/jobserver/study.py report build/study/resul
 `--pool` sets the tokens, by default one per logical core. Pass the number of cores the host really gives to a parallel
 build if that is lower: a power-saving mode or a container can hold it below the core count, and a pool above it
 measures the operating system's scheduler instead of the jobserver. `--equal`, `--long`, `--short`, `--repeat` and
-`--offset` size it. Every line of the results file is one trial with its
-raw job intervals, so the report can be recomputed.
+`--offset` size it. Every line of the results file is one trial with its raw job intervals, so the report can be
+recomputed.
 
 ## What it runs
 
@@ -49,7 +49,8 @@ one. Running jobs are not CPU use: a pool of 18 admits up to 18 jobs plus one pe
 
 ## Threshold
 
-Fixed before the measured runs. Only small functional trials on a loaded host came first, to test the runner.
+Fixed before the measured runs. Small functional trials came first, to test the runner, then solo builds and one round
+of `shared` trials, to choose the size of a job and of the pool. The threshold did not change after them.
 
 The current policy has a **material cost** if any of these holds over the medians of the repeated trials:
 
