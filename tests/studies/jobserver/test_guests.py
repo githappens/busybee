@@ -22,7 +22,7 @@ class GuestTests(unittest.TestCase):
         builds = {"native": build([(0, 4), (0, 4)]), "short": build([(1, 2)], submitted=1, admitted=1),
                   "g1": build([(0, 1)]), "g2": build([(0, 1), (0, 1)]),
                   "check": build([(2, 6), (2, 4), (2, 4)], submitted=2, admitted=2)}
-        result = analysis.guest_trial(builds, 2, 3)
+        result = analysis.guest_trial(builds, 2)
         self.assertEqual(result["batch_s"], 6)
         self.assertEqual(result["check_s"], 5)
         self.assertEqual(result["jobs_per_s"], 9 / 6)
@@ -32,7 +32,7 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(result["peak_beyond_implicit"], 3)
         self.assertEqual(result["over_budget_s"], 2)
         self.assertEqual(result["guest_peaks"], {"g1": 1, "g2": 2})
-        static = analysis.guest_trial(builds, 2, 3, static=True)
+        static = analysis.guest_trial(builds, 2, static=True)
         self.assertEqual(static["peak_beyond_implicit"], 4)
         self.assertEqual(static["builds"]["g2"]["implicit_seconds"], 0)
         self.assertEqual(static["builds"]["g2"]["token_seconds"], 2)

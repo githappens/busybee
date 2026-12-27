@@ -90,7 +90,7 @@ def trial(builds, pool, startup=2.0):
     return out
 
 
-def guest_trial(builds, pool, vcpus, static=False):
+def guest_trial(builds, pool, static=False):
     """Sweep simultaneous changes together. Only a running jobserver build
     can account for an implicit job. Static jobs use their grant instead."""
     out = trial(builds, pool)
@@ -123,5 +123,5 @@ def guest_trial(builds, pool, vcpus, static=False):
         demand += delta
         peak = max(peak, demand)
         at = end
-    out.update(peak_beyond_implicit=peak, over_budget_s=over, vcpus=vcpus, raw=builds)
+    out.update(peak_beyond_implicit=peak, over_budget_s=over, raw=builds)
     return out

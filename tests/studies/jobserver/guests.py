@@ -113,7 +113,7 @@ class Guest:
         self.run(f"cd {AT} && {SHELL} cmake --build build/out --target clean && rm -f jobs.log", 300)
 
 
-def guest_command(policy, guest, stats, pool, vcpus, build="cmake --build build/out"):
+def guest_command(policy, guest, stats, pool, vcpus, build):
     command = f"cd {AT} && STUDY_LOG={AT}/jobs.log exec {build}"
     if policy == "pool":
         return ["--class", "jobserver", "--", "sh", "-c", 'exec "$0" run "$1" pool "$2" "$3" 2>"$4"',
@@ -244,9 +244,7 @@ def trial(broker, guests, trees, policy, args, order, logs, cut=False):
             if name == "native":
                 command = ["--", "cmake", "--build", str(trees[name] / "out")]
             else:
-                cmd = "cmake --build build/out"
-                if cut and name == "g2":
-                    cmd = READY
+                cmd = READY if cut and name == "g2" else "cmake --build build/out"
                 command = guest_command(policy, guests[name], logs / f"{name}.stats", args.pool, args.vcpus, cmd)
             if cut and name != "g2":
                 wrapper = ('until test -f "$0"; do sleep 0.05; done; end=$1; shift; '
@@ -298,7 +296,7 @@ def trial(broker, guests, trees, policy, args, order, logs, cut=False):
             loss.update(build_ends=ends, exclusive_admitted=admitted, exclusive_after_last_s=admitted - max(ends.values()),
                         exclusive_after_clients_s=admitted - max(b["exited"] for b in done.values()),
                         exits={name: b.client.returncode for name, b in builds.items()})
-        return dict(analysis.guest_trial(done, args.pool, args.vcpus, static=policy != "pool"),
+        return dict(analysis.guest_trial(done, args.pool, static=policy != "pool"),
                     offsets=offsets, offsets_after=offsets_after, stats=stats, status_after=after,
                     order=order, policy=policy, **loss)
     finally:
