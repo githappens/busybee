@@ -27,14 +27,17 @@ import analysis
 HERE = Path(__file__).resolve().parent
 UNIT = """#include <algorithm>
 #include <map>
-#include <regex>
 #include <string>
 #include <vector>
 int unit_@N@(const std::string &text) {
-  static const std::regex word("([a-z]+)([0-9]*)");
   std::map<std::string, std::vector<int>> seen;
-  for (std::sregex_iterator it(text.begin(), text.end(), word), end; it != end; ++it)
-    seen[(*it)[1]].push_back((*it)[2].length() ? std::stoi((*it)[2]) : @N@);
+  std::string word;
+  for (char c : text) {
+    if (c >= 'a' && c <= 'z')
+      word += c;
+    else
+      seen[word].push_back(c - '0' + @N@), word.clear();
+  }
   int total = 0;
   for (auto &[key, all] : seen) {
     std::sort(all.begin(), all.end());
@@ -328,10 +331,10 @@ def main():
     go.add_argument("--out", type=Path, required=True)
     go.add_argument("--pool", type=int, help="tokens; default the host's logical cores")
     go.add_argument("--max-concurrent", type=int, default=4)
-    go.add_argument("--equal", type=int, default=160, help="jobs of each equal build")
-    go.add_argument("--long", type=int, default=220)
+    go.add_argument("--equal", type=int, default=100, help="jobs of each equal build")
+    go.add_argument("--long", type=int, default=140)
     go.add_argument("--short", type=int, default=24)
-    go.add_argument("--repeat", type=int, default=3)
+    go.add_argument("--repeat", type=int, default=2)
     go.add_argument("--offset", type=float, nargs="+", default=[0.0, 2.0], help="seconds between launches")
     go.add_argument("--scenario", nargs="+", default=["solo", "equal", "short"], choices=("solo", "equal", "short"))
     go.add_argument("--policy", nargs="+", default=["shared", "serial", "split", "reserve"],

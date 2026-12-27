@@ -15,7 +15,10 @@ nix develop -c nix shell --inputs-from . nixpkgs#cmake -c \
 nix develop -c python3 tests/studies/jobserver/study.py report build/study/results.jsonl
 ```
 
-`--equal`, `--long`, `--short`, `--repeat` and `--offset` size it. Every line of the results file is one trial with its
+`--pool` sets the tokens, by default one per logical core. Pass the number of cores the host really gives to a parallel
+build if that is lower: a power-saving mode or a container can hold it below the core count, and a pool above it
+measures the operating system's scheduler instead of the jobserver. `--equal`, `--long`, `--short`, `--repeat` and
+`--offset` size it. Every line of the results file is one trial with its
 raw job intervals, so the report can be recomputed.
 
 ## What it runs
@@ -42,7 +45,7 @@ needs no scheduler change, only a caller that knows its build is urgent.
 
 A launcher records when each compile starts and ends. The client's own messages give submission and admission. `ninja`
 runs one job on its implicit slot and takes a token for each further one, so a build's token time is its running jobs less
-one. Running jobs are not CPU use: a pool of 18 admits up to 18 jobs plus one per build.
+one. Running jobs are not CPU use: a pool of 12 admits up to 12 jobs plus one per build.
 
 ## Threshold
 
