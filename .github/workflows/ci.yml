@@ -130,6 +130,7 @@ jobs:
           python3 -m unittest discover -s sortie/tests
           python3 -m unittest discover -s scripts/vm/tests
           python3 -m unittest discover -s tests/scenarios/tests
+          python3 -m unittest discover -s tests/studies/jobserver
           bash sortie/test-machine-safety-hook.sh
           bash sortie/test-isolated-launcher.sh
           bash sortie/test-harness-docs.sh
