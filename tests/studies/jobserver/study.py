@@ -251,10 +251,8 @@ def run(args):
     broker = Broker(args.bin_dir, pool, args.max_concurrent)
     try:
         header = {"record": "setup", "pool": pool, "max_concurrent": args.max_concurrent, "units": sizes,
-                  "cpus": os.cpu_count(), "system": f"{os.uname().sysname} {os.uname().release} {os.uname().machine}",
-                  "busybee": version(broker.busybee, "--version"), "ninja": version("ninja", "--version"),
-                  "cmake": version("cmake", "--version"), "compiler": version("c++", "--version"),
-                  "broker_status": broker.status}
+                  "system": f"{os.uname().sysname} {os.uname().release} {os.uname().machine}",
+                  "busybee": version(broker.busybee, "--version"), **toolchain(), "broker_status": broker.status}
         planned = list(plans(args))
         with open(out, "w") as results:
             results.write(json.dumps(header) + "\n")

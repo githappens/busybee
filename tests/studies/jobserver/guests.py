@@ -400,18 +400,14 @@ def report(args):
         for key in ("moved", "most_held", "cpu_s"):
             print(f"relay {key}: {study.spread([s[key] for s in stats])}")
         waits = [sorted(s["wait_ns"]) for s in stats]
-        # Keep the original relay's per-build order statistics.
         for label, percentile in (("median", 50), ("p95", 95)):
             values = [w[len(w) * percentile // 100] / 1e6 if w else 0.0 for w in waits]
             print(f"relay wait_ms_{label}: {study.spread(values)}")
         trips = [o["round_trip_ns"] / 1e3 for t in trials for o in t["offsets"].values()]
         print(f"vsock round trip, best of 20: {study.spread(trips)} us")
-        if all("offsets_after" in t for t in trials):
-            drift = max(abs(t["offsets_after"][g]["offset_ns"] - t["offsets"][g]["offset_ns"])
-                        for t in trials for g in NAMES[1:])
-            print(f"largest absolute offset change: {drift} ns")
-        else:
-            print("largest absolute offset change unavailable (missing post-trial measurements)")
+        drift = max(abs(t["offsets_after"][g]["offset_ns"] - t["offsets"][g]["offset_ns"])
+                    for t in trials for g in NAMES[1:])
+        print(f"largest absolute offset change: {drift} ns")
         print("\n| held at cut | recovery s | from stop request s | free at end | exclusive after last build s | after clients s | "
               "peak beyond implicit | exits |")
         print("|---|---|---|---|---|---|---|---|")
