@@ -156,7 +156,8 @@ def command(policy, role, tree, pool, target=None):
     if policy == "serial":
         return ["--class", "none", "--", *build, "-j", str(pool)]
     if policy == "split" or policy == "reserve" and role == "short":
-        return ["--class", "static", "--cores", third, "--", *build, "-j", third]
+        # What busybee granted, which a busy pool can make less than was asked for.
+        return ["--class", "static", "--cores", third, "--", "sh", "-c", 'exec "$@" -j "$BUSYBEE_CORES"', "sh", *build]
     return ["--", *build]
 
 

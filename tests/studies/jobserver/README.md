@@ -34,8 +34,8 @@ discarded.
 |---|---|
 | `shared` | `busybee -- cmake --build`: today's default, all builds on the pool |
 | `serial` | `--class none`: one build at a time, first come first served |
-| `split` | `--class static --cores <pool / 3>` with a matching `-j`: a fixed third for every build |
-| `reserve` | the same fixed third for the short build and its dependent only; the long builds share the rest |
+| `split` | `--class static --cores <pool / 3>` and `-j "$BUSYBEE_CORES"`: at most a fixed third for every build |
+| `reserve` | the same request for the short build and its dependent only; the long builds stay on the pool |
 
 All four use flags busybee already has. `split` is the equal-share reference; `reserve` is the smallest mitigation: it
 needs no scheduler change, only a caller that knows its build is urgent.
